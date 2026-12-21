@@ -27,6 +27,11 @@ swiftc -swift-version 5 -warnings-as-errors \
   -o "$OUT/ImageExportsTests" Sources/ImageExports.swift Sources/MediaFormats.swift tests/swift/ImageExportsTests.swift
 "$OUT/ImageExportsTests"
 
+step "Model resolution presets"
+swiftc -swift-version 5 -warnings-as-errors -parse-as-library \
+  -o "$OUT/ResolutionTests" Sources/Resolution.swift tests/swift/ResolutionTests.swift
+"$OUT/ResolutionTests"
+
 step "Finish notification wording"
 swiftc -swift-version 5 -warnings-as-errors -parse-as-library \
   -o "$OUT/FinishedRunTests" Sources/FinishedRun.swift tests/swift/FinishedRunTests.swift

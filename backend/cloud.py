@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 
 import costs
+from catalog import FLUX_31, GOOGLE_SIZES, NANO_BANANA_3
 
 GOOGLE_BASE = "https://generativelanguage.googleapis.com/v1beta"
 OPENAI_BASE = "https://api.openai.com/v1"
@@ -29,8 +30,7 @@ OPENAI_COMPLEXITIES = ("low", "medium", "high")
 # Gemini takes a named shape and size instead of pixels. The Pro and Lite tables have no extreme ratios.
 GEMINI_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
 GEMINI_WIDE_RATIOS = GEMINI_RATIOS + ("1:4", "4:1", "1:8", "8:1")
-GEMINI_WIDE_MODELS = {"gemini-nano-banana-2.1", "gemini-3.1-flash-image"}
-GEMINI_NO_SIZE_MODELS = {"gemini-3.1-flash-lite-image"}  # no size table is published for Lite
+GEMINI_WIDE_MODELS = {NANO_BANANA_3, "gemini-nano-banana-2.1", "gemini-3.1-flash-image"}
 
 OPENAI_MIN_PIXELS = 655_360
 BFL_WAITING = {"Pending", "Reasoning", "Generating", "Queued", "Processing"}
@@ -73,6 +73,10 @@ class Job:
     frame_duration_ms: int | None = None
     gif_auto_size: bool = True
     markup_path: str | None = None
+    google_size: str | None = None
+    google_background: str | None = None
+    flux_mode: str | None = None
+    mask_path: str | None = None
 
 
 def set_key(provider: str, key: str | None) -> None:
@@ -207,7 +211,7 @@ def encode_reference(path: str) -> bytes:
     from PIL import Image
 
     with Image.open(path) as image:
-        if "A" in image.getbands():
+        if image.has_transparency_data:
             rgba = image.convert("RGBA")
             flat = Image.new("RGB", rgba.size, "white")
             flat.paste(rgba, mask=rgba.getchannel("A"))
@@ -216,6 +220,32 @@ def encode_reference(path: str) -> bytes:
     out = io.BytesIO()
     flat.save(out, format="JPEG", quality=95)
     return out.getvalue()
+
+
+def _png(image) -> bytes:
+    # Pillow propagates EXIF and color profiles to saved PNGs unless explicitly cleared.
+    image.info.clear()
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+def _mask(job: Job) -> bytes:
+    from PIL import Image
+
+    with Image.open(job.image_paths[0]) as first:
+        size = first.size
+    with Image.open(job.mask_path) as source:
+        mask = source.convert("L")
+    if mask.size != size:  # reference preparation may have resized image 1
+        mask = mask.resize(size, Image.Resampling.NEAREST)
+    if job.model == NANO_BANANA_3:
+        if size[0] * size[1] < 512**2 or max(size) > 8 * min(size):
+            raise CloudError("Nano Banana 3 masks need a base image of at least 0.26 MP and a shape within 8:1.")
+        mask = mask.point(lambda x: 255 if x > 127 else 0)
+    if not mask.getbbox():
+        raise CloudError("The mask is empty. Paint the area to change on image 1.")
+    return _png(mask)
 
 
 def encode_markup(path: str, first_image: str) -> bytes:
@@ -231,9 +261,7 @@ def encode_markup(path: str, first_image: str) -> bytes:
         layer = layer.resize(size, Image.Resampling.LANCZOS)
     if layer.getchannel("A").getextrema()[0] == 255:
         raise CloudError("The markup layer has no transparent pixels. Draw it again in the markup editor.")
-    out = io.BytesIO()
-    layer.save(out, format="PNG")
-    return out.getvalue()
+    return _png(layer)
 
 
 def _b64(data: bytes) -> str:
@@ -243,8 +271,12 @@ def _b64(data: bytes) -> str:
 # --- Google --------------------------------------------------------------------------------------
 
 
+def gemini_aspects(model: str) -> tuple[str, ...]:
+    return GEMINI_WIDE_RATIOS if model in GEMINI_WIDE_MODELS else GEMINI_RATIOS
+
+
 def gemini_aspect(model: str, width: int, height: int) -> str:
-    ratios = GEMINI_WIDE_RATIOS if model in GEMINI_WIDE_MODELS else GEMINI_RATIOS
+    ratios = gemini_aspects(model)
 
     def distance(ratio: str) -> float:
         w, h = ratio.split(":")
@@ -253,13 +285,34 @@ def gemini_aspect(model: str, width: int, height: int) -> str:
     return min(ratios, key=distance)
 
 
+def _google_reference(path: str, preserve_alpha: bool, base: bool) -> dict:
+    if preserve_alpha:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            if base or image.has_transparency_data:
+                data = _png(image.convert("RGBA" if image.has_transparency_data else "RGB"))
+                return {"inlineData": {"mimeType": "image/png", "data": _b64(data)}}
+    return {"inlineData": {"mimeType": "image/jpeg", "data": _b64(encode_reference(path))}}
+
+
 def _google(job: Job, should_stop) -> tuple[bytes, dict]:
     key = _key("google")
     parts: list[dict] = [{"text": job.prompt}]
-    parts += [{"inlineData": {"mimeType": "image/jpeg", "data": _b64(encode_reference(p))}} for p in job.image_paths]
+    banana3 = job.model == NANO_BANANA_3
+    for i, path in enumerate(job.image_paths):
+        base = banana3 and i == 0 and job.mask_path is not None
+        part = _google_reference(path, banana3, base)
+        parts.append(part)
+        if base:
+            part["imageMetadata"] = {"referenceType": "BASE_IMAGE"}
+            parts.append({"inlineData": {"mimeType": "image/png", "data": _b64(_mask(job))},
+                          "imageMetadata": {"referenceType": "MASK"}})
     image_config = {"aspectRatio": gemini_aspect(job.model, job.width, job.height)}
-    if job.model not in GEMINI_NO_SIZE_MODELS:
-        image_config["imageSize"] = "2K" if max(job.width, job.height) > 1400 else "1K"
+    if job.model in GOOGLE_SIZES:
+        image_config["imageSize"] = job.google_size or costs.google_size(job.width, job.height)
+    if banana3 and job.google_background:
+        image_config["background"] = job.google_background
     body = _post_json("google", f"{GOOGLE_BASE}/models/{job.model}:generateContent", {"x-goog-api-key": key},
                       {"contents": [{"role": "user", "parts": parts}],
                        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}},
@@ -271,7 +324,7 @@ def _google(job: Job, should_stop) -> tuple[bytes, dict]:
         inline = part.get("inlineData") or part.get("inline_data")
         if part.get("thought"):  # interim images while the model thinks
             continue
-        if inline and inline.get("data"):
+        if inline and inline.get("data") and (inline.get("mimeType") or "image/").startswith("image/"):
             found = inline["data"]  # the last image is the finished one
         elif part.get("text"):
             text.append(part["text"])
@@ -347,11 +400,15 @@ def _is_bfl_url(url: str) -> bool:
 def _bfl_payload(job: Job) -> dict:
     payload: dict = {"prompt": job.prompt, "width": job.width, "height": job.height}
     images = [_b64(encode_reference(p)) for p in job.image_paths]
-    if job.model.startswith("flux-3-"):
+    if job.model in (FLUX_31, "flux-3-image", "flux-3-image-klein"):
         # Unknown fields are a 422 on these endpoints: FLUX.3 Image has no seed or output_format.
         if images:
             payload["images"] = images
-        if job.model == "flux-3-image-klein":
+        if job.model == FLUX_31:
+            payload.update(mode=job.flux_mode or "quality", output_format="png")
+            if job.mask_path:
+                payload["mask"] = _b64(_mask(job))
+        elif job.model == "flux-3-image-klein":
             payload["output_format"] = "png"
             if job.seed is not None:
                 payload["seed"] = job.seed % 2**32
@@ -377,8 +434,6 @@ def _bfl(job: Job, should_stop) -> tuple[bytes, dict]:
     # The key goes to this URL, so it has to be BFL's own whatever the response says.
     if not isinstance(polling_url, str) or not _is_bfl_url(polling_url):
         raise CloudError("Black Forest Labs returned an unexpected polling address.")
-    cost, basis = costs.bfl_cost(task.get("cost"))
-    meta = {"cost_credits": task.get("cost"), "task_id": task.get("id"), "cost_usd": cost, "cost_basis": basis}
     deadline = time.monotonic() + POLL_TIMEOUT
     failures = 0
     with _client(httpx.Timeout(30.0)) as client:
@@ -426,6 +481,14 @@ def _bfl(job: Job, should_stop) -> tuple[bytes, dict]:
     except httpx.HTTPError as error:
         raise _transport_error("bfl", error, key)
     _raise_for_error("bfl", image, key)
+    # A settled cost on the finished task takes precedence over the submit-time credit hold.
+    credits = result.get("cost")
+    if credits is None:
+        credits = task.get("cost")
+    cost, basis = costs.bfl_cost(credits)
+    meta = {"cost_credits": credits, "task_id": task.get("id"), "cost_usd": cost, "cost_basis": basis}
+    if job.model == FLUX_31:
+        meta["mode"] = job.flux_mode or "quality"
     return image.content, meta
 
 
@@ -449,7 +512,9 @@ def decode(data: bytes):
         image.load()
     except (UnidentifiedImageError, OSError):
         raise CloudError("The provider's response wasn't a readable image.") from None
-    return image if image.mode in ("RGB", "RGBA") else image.convert("RGB")
+    if image.has_transparency_data:
+        return image if image.mode == "RGBA" else image.convert("RGBA")
+    return image if image.mode == "RGB" else image.convert("RGB")
 
 
 def file_size(data: bytes, output_format: str) -> tuple[int, int] | None:

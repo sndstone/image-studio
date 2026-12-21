@@ -122,7 +122,7 @@ struct GenerateBar: View {
     }
 
     private var progress: Double? {
-        if let s = model.status, s.phase == "converting", s.total_steps > 0 {
+        if let s = model.status, ["converting", "sampling"].contains(s.phase), s.total_steps > 0 {
             return min(0.95, max(0, Double(s.step) / Double(s.total_steps)))
         }
         guard let s = model.status, ["encoding", "denoising", "decoding", "saving"].contains(s.phase),

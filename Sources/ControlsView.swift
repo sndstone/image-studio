@@ -101,7 +101,9 @@ struct ControlsView: View {
             ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    section("Reference images") { ReferencesView() }
+                    if model.currentModel?.isNemotron != true {
+                        section("Reference images") { ReferencesView() }
+                    }
 
                     section("Model") { ModelSectionView() }
 
@@ -112,8 +114,24 @@ struct ControlsView: View {
                         let info = model.currentModel
                         let fixedSteps = info?.fixed_steps == true
                         if let info, info.cloud_provider == "openai" { OpenAIOptionsView(info: info) }
+                        if info?.isNanoBanana3 == true {
+                            Picker("Background", selection: $model.googleBackground) {
+                                Text("Auto").tag("AUTO")
+                                Text("Transparent").tag("TRANSPARENT")
+                                Text("Opaque").tag("OPAQUE")
+                            }
+                            .help("Auto follows the prompt and the transparency of your reference images.")
+                        }
+                        if info?.isFlux31 == true {
+                            Picker("Mode", selection: $model.fluxMode) {
+                                Text("Fast").tag("fast")
+                                Text("Quality").tag("quality")
+                            }
+                            .pickerStyle(.segmented)
+                            .help("Fast costs less. Quality favors fine details and consistency across references.")
+                        }
                         // Cloud models with nothing to set don't show the local models' fixed controls.
-                        if !(info?.isCloud == true && fixedSteps) {
+                        if info?.isNemotron != true && !(info?.isCloud == true && fixedSteps) {
                         LabeledContent("Steps") {
                             HStack {
                                 Slider(value: Binding(get: { Double(min(model.steps, 50)) },
@@ -130,7 +148,7 @@ struct ControlsView: View {
                             UnsupportedNote("Fixed at \(model.steps) steps: this turbo model was trained for exactly that many.")
                         }
                         }
-                        if !(info?.isCloud == true && info?.usesGuidance == false) {
+                        if info?.isNemotron != true && !(info?.isCloud == true && info?.usesGuidance == false) {
                         LabeledContent("Guidance") {
                             HStack {
                                 Slider(value: $model.guidance, in: (info?.min_guidance ?? 0)...10, step: 0.5)
@@ -152,9 +170,28 @@ struct ControlsView: View {
                         }
                         }
                         if info?.supports_step_cache == true { Toggle("Fast", isOn: $model.fast) }
+                        if info?.isNemotron == true {
+                            Toggle("Low memory (SSD-backed)", isOn: $model.nemotronLowMemory)
+                                .help("Keeps more expert weights backed by the model file to reduce memory use. Generation may take longer.")
+                            Toggle("Stream preview by blocks", isOn: $model.nemotronStreamPreview)
+                                .disabled(!model.livePreview)
+                                .help("Shows image blocks as tokens arrive, including unfinished rows. Requires Live preview in Settings.")
+                            if !model.livePreview {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text("Live preview is off in Settings.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Button("Open Settings…") { model.openGeneralSettings() }
+                                        .buttonStyle(.link).font(.caption)
+                                }
+                            }
+                        }
                         if info?.supports_enhance == true { Toggle("Improve prompt", isOn: $model.enhancePrompt).disabled(model.references.isEmpty) }
                         LabeledContent("Images") {
                             Stepper("\(model.count)", value: $model.count, in: 1...16)
+                        }
+                        if info?.isNemotron == true && model.count > 1 {
+                            Text("Images share one prompt and generate together in batches.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         if info?.supports_seed == false {
                             UnsupportedNote("\(info?.name ?? "This model") has no seed: every run differs.")
@@ -168,7 +205,7 @@ struct ControlsView: View {
                                 }
                             }
                         }
-                        if info?.isCloud != true {
+                        if info?.isCloud != true && info?.isNemotron != true {
                         let negativeOK = info?.supports_negative == true
                         TextField("Negative prompt (what to avoid)", text: $model.negativePrompt, axis: .vertical)
                             .lineLimit(1...3)
@@ -185,7 +222,7 @@ struct ControlsView: View {
                         }
                     }
 
-                    if model.currentModel?.isCloud != true {
+                    if model.currentModel?.isCloud != true && model.currentModel?.isNemotron != true {
                     DisclosureGroup("LoRAs" + (model.loras.isEmpty ? "" : " (\(model.loras.count))"), isExpanded: $showAdvanced) {
                         LorasView().padding(.top, 6)
                     }
@@ -469,10 +506,16 @@ struct ReferencesView: View {
                     }
                 }
                 if info.supports_mask == true {
-                    TextField("Only change…", text: $model.autoMask).textFieldStyle(.roundedBorder).disabled(!hasImages)
+                    if !info.isCloud {
+                        TextField("Only change…", text: $model.autoMask).textFieldStyle(.roundedBorder).disabled(!hasImages)
+                    }
                     HStack {
                         Button("Paint Mask…") { model.showMaskEditor = true }.disabled(!hasImages)
                         if model.maskPath != nil { Button("Clear Mask") { model.maskPath = nil } }
+                    }
+                    if info.isCloud && model.maskPath != nil {
+                        Text("The painted mask goes to \(cloudProviderName(info)) with image 1.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if info.supports_markup == true {
@@ -576,51 +619,3 @@ struct ReferencesView: View {
     }
 
 }
-
-struct SizeView: View {
-    @EnvironmentObject var model: AppModel
-    @FocusState private var dimensionFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 54), spacing: 6)], spacing: 6) {
-                ForEach(aspectPresets) { preset in
-                    let active = model.width == preset.width && model.height == preset.height
-                    Button(preset.label) {
-                        model.autoSize = false
-                        model.width = preset.width
-                        model.height = preset.height
-                        model.normalizeSize()
-                    }
-                    .buttonStyle(StudioButtonStyle(emphasized: active))
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                }
-            }
-            HStack {
-                TextField("W", value: $model.width, format: .number.grouping(.never)).frame(width: 64).focused($dimensionFocused).onSubmit { model.autoSize = false; model.normalizeSize() }
-                Text("×")
-                TextField("H", value: $model.height, format: .number.grouping(.never)).frame(width: 64).focused($dimensionFocused).onSubmit { model.autoSize = false; model.normalizeSize() }
-                Text("px").foregroundStyle(.secondary)
-                Spacer()
-            }
-            .textFieldStyle(.roundedBorder)
-            HStack {
-                Toggle(model.references.count >= 2 ? "Match image" : "Match image 1 (~1 MP)", isOn: $model.autoSize)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .help("Use that image's shape at about one megapixel")
-                if model.references.count >= 2 {
-                    Picker("", selection: Binding(get: { model.sizeReference },
-                                                  set: { model.sizeReferenceIsAuto = false; model.sizeReference = $0 })) {
-                        ForEach(model.references.indices, id: \.self) { Text("\($0 + 1)").tag($0) }
-                    }
-                    .labelsHidden().frame(width: 52).controlSize(.small)
-                    .disabled(!model.autoSize)
-                    .help("Which image's shape the result takes. When putting something into a scene, pick the scene.")
-                }
-            }
-        }
-        .onChange(of: dimensionFocused) { _, focused in if !focused, !model.restoringSettings { model.autoSize = false; model.normalizeSize() } }
-    }
-}
-

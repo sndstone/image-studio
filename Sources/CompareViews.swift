@@ -51,8 +51,14 @@ struct CompareSheet: View {
         }
         .task(id: chosen) {
             guard chosen.count >= 2 else { plan = nil; return }
-            plan = try? await model.backend.comparePlan(models: Array(chosen), width: model.width, height: model.height, quantize: model.quantize,
-                                                        quality: model.openaiQuality, complexity: model.openaiComplexity)
+            var dimensions: [String: [Int]] = [:]
+            for info in candidates where chosen.contains(info.id) {
+                let (w, h) = model.normalizedDimensions(for: info)
+                dimensions[info.id] = [w, h]
+            }
+            plan = try? await model.backend.comparePlan(dimensions: dimensions, quantize: model.quantize,
+                                                        quality: model.openaiQuality, complexity: model.openaiComplexity,
+                                                        googleSize: model.googleSize, fluxMode: model.fluxMode)
         }
     }
 
@@ -65,6 +71,8 @@ struct CompareSheet: View {
                     HStack {
                         Text(info.name)
                         Spacer()
+                        if let size = info.supportedGoogleSize(model.googleSize) { Text(size).font(.caption) }
+                        if info.isFlux31 { Text(model.fluxMode.capitalized).font(.caption) }
                         if !info.isCloud { Text("\(info.default_steps) steps").font(.caption).foregroundStyle(.secondary) }
                     }
                 }

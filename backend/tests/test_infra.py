@@ -156,7 +156,8 @@ class InfraTests(unittest.TestCase):
         self.assertEqual([i['id'] for i in s.scan(set(), set())], [f'optimized:{folder.name}'])
 
     def test_retry_auth_and_transient(self):
-        with patch.object(worker, 'snapshot_download', side_effect=[httpx.ConnectError('offline')]*3+[None]) as fetch, patch.object(worker.time, 'sleep') as sleep:
+        (self.root/'weights.bin').write_bytes(b'weights')
+        with patch.object(worker, 'snapshot_download', side_effect=[httpx.ConnectError('offline')]*3+[str(self.root)]) as fetch, patch.object(worker.time, 'sleep') as sleep:
             worker.download({'repo':'r', 'patterns':['*']})
             self.assertEqual(fetch.call_count, 4)
             self.assertEqual([c.args[0] for c in sleep.call_args_list], [1,2,4])
@@ -164,6 +165,29 @@ class InfraTests(unittest.TestCase):
         with patch.object(worker, 'snapshot_download', side_effect=error) as fetch, patch.object(worker.time, 'sleep'):
             with self.assertRaises(worker.HfHubHTTPError): worker.download({'repo':'r', 'patterns':['*']})
             self.assertEqual(fetch.call_count, 1)
+
+    def test_download_rejects_empty_or_missing_required_files(self):
+        source = {'repo': 'org/model', 'patterns': ['adapter.safetensors']}
+        with patch.object(worker, 'snapshot_download', return_value=str(self.root)) as fetch:
+            with self.assertRaisesRegex(RuntimeError, 'No files matched.*org/model'):
+                worker.download(source)
+            self.assertEqual(fetch.call_count, 1)
+            (self.root/'unrelated.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'No files matched'):
+                worker.download(source)
+            with self.assertRaisesRegex(RuntimeError, 'Missing required files.*adapter.safetensors'):
+                worker.download({**source, 'patterns': ['*.json', 'adapter.safetensors']})
+            (self.root/'adapter.safetensors').write_bytes(b'weights')
+            worker.download(source)
+            # Optional wildcard patterns need not match when the required files exist.
+            worker.download({**source, 'patterns': ['adapter.safetensors', 'optional/*.json']})
+
+    def test_uncensored_variants_download_and_load_same_mirrored_lora(self):
+        for model_id in ('qwen-image-2.1-uncensored', 'qwen-image-2.1-uncensored-turbo'):
+            spec = catalog.get(model_id, include_custom=False)
+            self.assertIn((catalog.UNCENSORED_REPO, catalog.UNCENSORED_LORA), spec.builtin_loras)
+            self.assertIn(catalog.Source(catalog.UNCENSORED_REPO, [catalog.UNCENSORED_LORA]), spec.sources)
+            self.assertNotEqual(catalog.UNCENSORED_REPO, 'abenzerps/Qwen-Image-2.1-Uncensored-Quantized')
 
 
 if __name__ == '__main__': unittest.main()

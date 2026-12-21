@@ -48,7 +48,21 @@ models, or add a custom checkpoint (Hugging Face repo or local folder, e.g. from
 | Qwen-Image 2.1 Uncensored (Turbo / full) | Oct 2026 | Qwen-Image 2.1 + abenzerps' uncensored LoRA (30 MB; identical to their merged files), no content filter |
 | Z-Image Turbo (GGUF Q8) | Nov 2025 | unsloth GGUF transformer, converted once to bf16 in `~/Library/Application Support/Image Studio/converted/z-image-turbo`; 9 steps, ~25 s/image, img2img from one image, Apache 2.0 |
 | Krea 2 Turbo | Jun 2026 | photorealism, img2img from one image, gated, 4-bit (~18 GB) |
+| Nemotron Labs Image (Q4_0) | Nov 2026 | Text-to-image via llama.cpp, shared generation batches and progressive previews, ~21.5 GB download, NVIDIA non-commercial research and evaluation license |
 | SeedVR2 Upscaler (3B) | tool | "Upscale 2×" on a result; 1024² → 2048² in ~55 s, ~16 GB peak; outputs up to ~2048² |
+
+Nemotron starts with one image. Use **Images** in Generation to choose a batch size.
+Image Studio reuses the downloaded Nemotron weights from the Hugging Face cache and downloads
+its pinned Apple Silicon llama.cpp runtime if needed. Batches of up to six images on Macs
+with at least 24 GiB share prompt processing and generate the visual tokens together.
+**Stream preview by blocks** starts with the first 16 × 16 patch and groups nearby patches
+into updates when tokens arrive faster than the preview decoder. The partial
+image can shift near section boundaries until the full image is decoded. After
+generation the app releases the model, decodes finished grids together on Metal when available,
+and publishes the resulting PNGs. A 24 GB Mac may use several GB of swap during generation.
+Enable **Low memory (SSD-backed)** under Generation to keep more expert weights backed by the
+GGUF on disk and limit temporary buffers during prompt processing and final pixel decoding.
+This may take longer.
 
 Backend modules: `catalog.py` (model list + mflux pipeline adapters), `downloads.py` /
 `download_worker.py` (cancellable downloads, progress, deletion), `gguf_convert.py` (Z-Image GGUF),
@@ -98,15 +112,48 @@ bf16 converted copy. Outdated optimized copies are also listed for cleanup.
   for Qwen (brush or "Only change…"), several LoRAs, variations and sweeps, persistent queue with pause/retry,
   before/after wipe, history search and favorites, settings inspector, export (PNG/JPEG/HEIC/WebP), offline mode.
 
+## Choosing a resolution
+
+In **Size**, choose a shape or enter the width and height. The lock keeps the aspect ratio while you type.
+The double arrow swaps width and height. Shape buttons include 4:5, 5:4, 21:9 and, where supported, ratios
+up to 8:1. For Google models, the highlighted shape shows the closest available aspect ratio.
+
+Open **Resolution** to compare output sizes before choosing one. For local models, GPT Image and the FLUX API,
+the menu shows megapixels and pixel dimensions. **Max** fits the model’s pixel and side limits. The app
+remembers your last size for each model. Changing shape keeps the target pixel count as close as possible.
+
+Local estimates show time per image without model loading, plus approximate peak memory from measured runs
+or model defaults. Cloud estimates use list prices or similar images in the library. A dash means no estimate
+is available. Opening the menu makes no requests to a cloud provider.
+
+With reference images, use **Match → Shape** to keep your resolution target or **Original** to follow the
+chosen image’s dimensions. If the original is outside the model’s limits, the fields show the adjusted size.
+Google models match shape only because they use named output tiers.
+
+Nano Banana 2.1, 2 and Pro offer **Auto**, **1K** and **2K**. Nano Banana 3 also offers **4K** and **8K**.
+On 2 Lite, Google chooses the resolution.
+
 ## Cloud models
 
 Next to the local models, the model picker has a **Cloud** section. Add keys in **Settings → Cloud**:
 
 | Provider | Models | Get a key |
 | --- | --- | --- |
-| Google | Nano Banana 2.1, 2, Pro, 2 Lite | [AI Studio](https://aistudio.google.com/apikey) |
+| Google | Nano Banana 3, 2.1, 2, Pro, 2 Lite | [AI Studio](https://aistudio.google.com/apikey) |
 | OpenAI | GPT Image 2.6 and 2.5 (Sunburst, Flare), GPT Image 2 | [API keys](https://platform.openai.com/api-keys) |
-| Black Forest Labs | FLUX.3 Image, FLUX.3 klein, FLUX.2 max, pro, flex, klein | [Dashboard](https://dashboard.bfl.ai) |
+| Black Forest Labs | FLUX 3.1 Image, FLUX.3 Image, FLUX.3 klein, FLUX.2 max, pro, flex, klein | [Dashboard](https://dashboard.bfl.ai) |
+
+With [Nano Banana 3](https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-3), width and height choose
+the closest supported shape. **Resolution** defaults to 1K, or 2K when the longer side exceeds 1400 pixels.
+Choose 1K, 2K, 4K or 8K explicitly to override it. Use **Background → Transparent** for a cutout, **Opaque** for a
+solid background or **Auto** to follow the prompt. Transparent references keep their alpha channel.
+
+With [FLUX 3.1 Image](https://docs.bfl.ai/flux_3_1/flux31_image_overview), choose **Quality** (default) or
+**Fast** in Generation. Image Studio accepts exact sizes up to 4096 × 4096 and adjusts small or extreme shapes
+to at least 0.25 MP and an aspect ratio between 1:8 and 8:1.
+
+Both models support **Paint Mask…** on image 1. Paint the area to change. Nano Banana 3 takes up to 14
+reference images. FLUX 3.1 takes 10, or 9 when a mask is attached. Compare omits painted masks.
 
 **Save & Test** checks a key with a free, read-only call. **Test Image (billed)** generates one small image with
 the provider's cheapest model, which also catches missing billing, quota or OpenAI organization verification.
@@ -141,7 +188,7 @@ stays loaded, so switching back is instant; otherwise it's unloaded first.
 **Costs** (⇧⌘K or the toolbar's $ button) has a **Dashboard** (today, this month, all time, the last 30 days by
 provider, spending by model, the BFL balance), **Images** (each image's cost and where the figure came from) and
 **Prices**. The cost also shows beside each image. Figures come from Black Forest Labs' reported cost per job, or
-from the tokens in the response at Google's and OpenAI's published rates (checked 2026-11-05, kept in
+from the tokens in the response at Google's and OpenAI's published rates (checked 2026-11-05, with Nano Banana 3 added 2026-12-13, kept in
 `backend/costs.py`). The ledger is `cloud-costs.jsonl` in the app's support folder.
 
 Costs covers only the images still in your library. Moving an image to the Trash, or removing it in Finder, removes
@@ -154,8 +201,10 @@ or failed in flight have no entry. So **these totals aren't your spending: only 
 Setup accesses Python/package sources (and Homebrew or GitHub if uv needs installing). Model downloads,
 file manifests and token checks contact Hugging Face. With local models, prompts, reference images and
 generated images stay on this Mac. **Cloud models are the exception:** when you pick one, the prompt and
-reference images (re-encoded as JPEG, so without EXIF) go to that provider under its terms, and your account
-is billed. Without an API key nothing is sent. Offline mode disables Hugging Face downloads and cloud models.
+reference images and any painted mask or markup go to that provider under its terms, and your account
+is billed. References are re-encoded without EXIF, usually as JPEG. Nano Banana 3 uses PNG for transparent
+references and for the base image of a masked edit. Masks and markup use PNG.
+Without an API key nothing is sent. Offline mode disables Hugging Face downloads and cloud models.
 PNG prompt/path metadata is off by default; enable it in Settings if wanted. Settings still accompany
 results in local JSON sidecars. A saved Hugging Face token is stored in the macOS Keychain item
 service `local.imagestudio`, account `huggingface-token`; cloud API keys are in the same service, account
@@ -170,7 +219,7 @@ service `local.imagestudio`, account `huggingface-token`; cloud API keys are in 
 Builds are signed with a self-signed identity kept in `~/Library/Application Support/Image Studio Signing/` (a private keychain), so macOS remembers "Always Allow" for the app's Keychain item across rebuilds. Existing project `.signing/` material is moved there on the next build. Deleting
 that signing directory creates a new identity and macOS asks once more.
 
-Setup installs exact versions from the bundled `requirements.lock`; runtime version is 3.
+Setup installs exact versions from the bundled `requirements.lock`. The runtime version is 5.
 
 UI test hooks (environment variables, ignored otherwise): `IMAGE_STUDIO_SKIP_KEYCHAIN`, `IMAGE_STUDIO_TEST_MODEL`,
 `IMAGE_STUDIO_TEST_REFERENCES`, `IMAGE_STUDIO_TEST_MODE`, `IMAGE_STUDIO_TEST_GUIDANCE`, `IMAGE_STUDIO_TEST_SCROLL=1`,

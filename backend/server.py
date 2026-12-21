@@ -40,6 +40,7 @@ if "IMAGE_STUDIO_HF_TOKEN" in os.environ:
 import catalog
 import cloud
 import costs
+import nemotron
 import optimized
 from core import (DiskSpaceError, assert_mlx_thread, atomic_json, memory_snapshot, preflight_memory, total_memory,
                   require_disk, save_file, save_png, unique_path, verify_png)
@@ -154,7 +155,7 @@ def _prepare_reference(path: str, max_megapixels: float = 2.0) -> str:
     with image:
         transposed = ImageOps.exif_transpose(image)
         with transposed:
-            image = transposed.convert("RGBA" if "A" in transposed.getbands() else "RGB")
+            image = transposed.convert("RGBA" if transposed.has_transparency_data else "RGB")
     if needs_resize:
         ratio = math.sqrt(max_megapixels * 1e6 / (image.width * image.height))
         image.thumbnail((max(1, int(image.width * ratio)), max(1, int(image.height * ratio))), Image.Resampling.LANCZOS)
@@ -190,6 +191,8 @@ class GenerateRequest(BaseModel):
     auto_mask: str | None = None
     enhance_prompt: bool = False
     keep_loaded: bool = False  # Compare: leave this model loaded for the next one when memory allows
+    nemotron_low_memory: bool | None = None
+    nemotron_stream_preview: bool | None = None
     # OpenAI
     quality: str | None = None
     complexity: str | None = None
@@ -198,6 +201,9 @@ class GenerateRequest(BaseModel):
     frame_duration_ms: int | None = None
     gif_auto_size: bool = True
     markup_path: str | None = None  # a transparent annotation layer over image 1
+    google_size: str | None = None
+    google_background: str | None = None
+    flux_mode: str | None = None
 
 
 class CloudBatchRequest(BaseModel):
@@ -206,6 +212,9 @@ class CloudBatchRequest(BaseModel):
 
 class ComparePlanRequest(BaseModel):
     models: list[str]
+    dimensions: dict[str, tuple[int, int]] = Field(default_factory=dict)
+    google_size: str | None = None
+    flux_mode: str | None = None
     width: int = 1024
     height: int = 1024
     quantize: int | None = None
@@ -227,6 +236,17 @@ class StorageRequest(BaseModel):
 
 class EstimateRequest(GenerateRequest):
     prompt: str = ""
+
+
+class ResolutionChoice(BaseModel):
+    width: int
+    height: int
+    google_size: str | None = None
+
+
+class ResolutionEstimatesRequest(BaseModel):
+    request: EstimateRequest
+    choices: list[ResolutionChoice] = Field(min_length=1, max_length=24)
 
 
 class SettingsRequest(BaseModel):
@@ -763,7 +783,8 @@ def _model_json(spec: catalog.ModelSpec, usage: dict[str, int], loaded_snapshot=
     if spec.cloud_provider:
         # Nothing on disk or in memory; "downloaded" means ready to use, which here takes an API key.
         ready = cloud.has_key(spec.cloud_provider)
-        return {**spec.to_json(), "memory_gb": {}, "memory_measured": [], "shared_with": [], "disk_bytes": 0,
+        aspects = cloud.gemini_aspects(spec.cloud_model) if spec.cloud_provider == "google" else None
+        return {**spec.to_json(), "google_aspects": aspects, "memory_gb": {}, "memory_measured": [], "shared_with": [], "disk_bytes": 0,
                 "own_bytes": 0, "optimized": {}, "loaded": False, "loaded_quant": None,
                 "status": {"downloaded": ready, "downloading": False, "bytes_present": 0, "bytes_total": None,
                            "error": None}}
@@ -977,6 +998,8 @@ def load_model(model_id: str, req: LoadRequest):
     spec = _spec(model_id)
     if spec.cloud_provider:
         raise HTTPException(400, f"{spec.name} runs in the cloud; there is nothing to load.")
+    if spec.family == "nemotron":
+        raise HTTPException(400, f"{spec.name} loads when you generate a batch.")
     _acquire("load")
     try:
         on_mlx(_load, spec, req.quantize, req.lora_path, req.lora_scale)
@@ -1166,7 +1189,12 @@ def compare_plan(req: ComparePlanRequest):
     for spec in remote:
         quality = (req.quality if req.quality in spec.cloud_qualities else "auto") if spec.cloud_qualities else None
         complexity = req.complexity if spec.cloud_complexity else None
-        estimates.append(costs.estimate(spec.cloud_provider, spec.cloud_model, req.width, req.height, quality,
+        width, height = req.dimensions.get(spec.id, (req.width, req.height))
+        if width <= 0 or height <= 0:
+            raise HTTPException(400, "Comparison dimensions must be positive.")
+        estimates.append(costs.estimate(spec.cloud_provider, spec.cloud_model, width, height, quality,
+                                        google_size=req.google_size if req.google_size in spec.google_sizes else None,
+                                        flux_mode=(req.flux_mode or "quality") if spec.cloud_model == catalog.FLUX_31 else None,
                                         complexity=complexity, output_format=None, frame_count=None, gif_auto_size=None)[0])
     keep_loaded, needed = False, 0
     if len(local) >= 2:
@@ -1250,17 +1278,31 @@ def normalize_request(req: GenerateRequest, require_prompt: bool = True):
         raise HTTPException(400, f"{spec.name} is a tool, not an image generator.")
     if require_prompt and not req.prompt.strip():
         raise HTTPException(400, "Prompt is empty")
-    for name, lo, hi in (("width", 256, 2048), ("height", 256, 2048), ("steps", 1, 100),
+    flux31 = spec.cloud_model == catalog.FLUX_31
+    banana3 = spec.cloud_model == catalog.NANO_BANANA_3
+    max_side = 4096 if flux31 else 2048
+    for name, lo, hi in (("width", 256, max_side), ("height", 256, max_side), ("steps", 1, 100),
                          ("count", 1, 16), ("guidance", 0, 20)):
         value = getattr(req, name)
         if not math.isfinite(value) or not lo <= value <= hi:
             raise HTTPException(400, f"{name} must be between {lo} and {hi}")
     if req.width * req.height / 1e6 > spec.max_megapixels:
         raise HTTPException(400, f"{spec.name} supports up to {spec.max_megapixels:g} megapixels; reduce width or height.")
+    if flux31:
+        if req.width * req.height < 250_000 or max(req.width, req.height) > 8 * min(req.width, req.height):
+            raise HTTPException(400, "FLUX 3.1 needs at least 0.25 MP and an aspect ratio between 1:8 and 8:1.")
+        if req.flux_mode not in (None, "quality", "fast"):
+            raise HTTPException(400, "FLUX 3.1 mode must be quality or fast.")
+    if spec.cloud_provider == "google" and req.google_size is not None and req.google_size not in spec.google_sizes:
+        raise HTTPException(400, f"{spec.name} does not support the requested resolution.")
+    if banana3 and req.google_background not in (None, "AUTO", "TRANSPARENT", "OPAQUE"):
+        raise HTTPException(400, "Unknown Nano Banana 3 background.")
     if req.strength is not None and (not math.isfinite(req.strength) or not 0 <= req.strength <= 1):
         raise HTTPException(400, "strength must be between 0 and 1")
     if req.seed is not None and req.seed < 0:
         raise HTTPException(400, "seed must be at least 0 or null")
+    if req.seed is not None and req.seed > 2**63 - req.count:
+        raise HTTPException(400, "Choose a smaller seed so every image in this batch fits in a 64-bit integer.")
     paths = req.image_paths[:spec.max_refs] if spec.edit != "none" else []
     mode = req.image_mode if req.image_mode in spec.image_modes else spec.image_modes[0]
     if req.mask_path is not None or req.auto_mask is not None:
@@ -1268,12 +1310,17 @@ def normalize_request(req: GenerateRequest, require_prompt: bool = True):
             raise HTTPException(400, "This model does not support masks")
         if not paths:
             raise HTTPException(400, "A mask needs at least one reference image")
+        if spec.cloud_provider and req.auto_mask is not None:
+            raise HTTPException(400, "Use a painted mask with this model.")
+        if flux31 and len(paths) > 9:
+            raise HTTPException(400, "FLUX 3.1 accepts at most 9 reference images with a painted mask.")
         if req.auto_mask is not None and not req.auto_mask.strip():
             raise HTTPException(400, "Mask description is empty")
     if req.enhance_prompt and spec.supports_enhance and not paths:
         raise HTTPException(400, "Prompt enhancement needs at least one reference image")
-    loras = [] if spec.cloud_provider else [item.model_dump() for item in req.loras]
-    if not loras and req.lora_path and not spec.cloud_provider:
+    uses_loras = not spec.cloud_provider and spec.family != "nemotron"
+    loras = [item.model_dump() for item in req.loras] if uses_loras else []
+    if not loras and req.lora_path and uses_loras:
         loras = [{"path": req.lora_path, "scale": req.lora_scale}]
     for item in loras:
         if not item["path"].strip() or not math.isfinite(item["scale"]):
@@ -1296,6 +1343,10 @@ def normalize_request(req: GenerateRequest, require_prompt: bool = True):
         "fast": req.fast and spec.supports_step_cache,
         "enhance_prompt": req.enhance_prompt and spec.supports_enhance,
         "negative_prompt": req.negative_prompt if spec.supports_negative and spec.passes_per_step(guidance) > 1 else None,
+        "image_paths": paths,
+        "flux_mode": (req.flux_mode or "quality") if flux31 else None,
+        "google_size": req.google_size if spec.google_sizes else None,
+        "google_background": (req.google_background or "AUTO") if banana3 else None,
         **openai_options,
     })
     return normalized, spec, paths
@@ -1303,18 +1354,36 @@ def normalize_request(req: GenerateRequest, require_prompt: bool = True):
 
 @app.post("/estimate")
 def estimate(req: EstimateRequest):
+    return _estimate(req)
+
+
+@app.post("/estimate/resolutions")
+def resolution_estimates(batch: ResolutionEstimatesRequest):
+    """Estimate the menu in one pass over the local timing file or cloud ledger. No provider calls."""
+    provider = _spec(batch.request.model).cloud_provider
+    ledger = costs.entries() if provider in ("bfl", "openai") else None
+    data = None if provider else timings._read()
+    return [_estimate(batch.request.model_copy(update=choice.model_dump()), ledger=ledger, timing_data=data)
+            for choice in batch.choices]
+
+
+def _estimate(req: EstimateRequest, *, ledger=None, timing_data=None):
     req, spec, paths = normalize_request(req, require_prompt=False)  # asked before a prompt is typed
     if spec.cloud_provider:
         cost, basis = costs.estimate(spec.cloud_provider, spec.cloud_model, *_cost_size(req), req.quality,
-                                     **_cost_options(req))
+                                     ledger=ledger, **_cost_options(req))
         return {"seconds": None, "load_seconds": 0, "basis": "none", "steps_run": req.steps, "passes": 1,
                 "cost_usd": cost, "cost_basis": basis}
     kind = timings.kind_of(paths, req.image_mode)
     passes = spec.passes_per_step(req.guidance)
     run = timings.steps_run(spec, req.steps, req.strength, kind)
     key = _model_key(spec, _quant(spec, req.quantize), [item.model_dump() for item in req.loras])
-    result = timings.estimate(spec.id, _quant(spec, req.quantize), kind, run, passes,
-                              req.width * req.height / 1e6, len(paths), req.count, needs_load=state.model_key != key and key not in state.parked)
+    mp = req.width * req.height / 1e6
+    result = timings.estimate(spec.id, _quant(spec, req.quantize), kind, run, passes, mp, len(paths), req.count,
+                              needs_load=state.model_key != key and key not in state.parked, data=timing_data)
+    if timing_data is not None:
+        memory = _memory_gb(spec, mp, kind, low_memory=state.low_memory == "always", timing_data=timing_data)
+        result["peak_gb"] = memory.get(str(req.quantize))
     return {**result, "steps_run": run, "passes": passes}
 
 
@@ -1369,6 +1438,8 @@ def set_settings(req: SettingsRequest):
         state.last_activity = time.time()
     if req.live_preview is not None:
         state.live_preview = req.live_preview
+        if not req.live_preview:
+            state.preview = None
     if req.embed_metadata is not None:
         from mflux.utils.image_util import ImageUtil
 
@@ -1438,7 +1509,7 @@ def generate_cloud_batch(batch: CloudBatchRequest):
         if not spec.cloud_provider:
             raise HTTPException(400, f"{spec.name} isn't a cloud model.")
         _require_cloud(spec)
-        for path in [*paths, *([req.markup_path] if req.markup_path is not None else [])]:
+        for path in [*paths, *[p for p in (req.mask_path, req.markup_path) if p is not None]]:
             _check_input(path)
     _acquire("generate")
     started = time.time()
@@ -1498,6 +1569,8 @@ def generate(req: GenerateRequest):
         state.memory_warning = warning["message"] if warning["level"] != "ok" else None
         if state.memory_warning:
             log.warning(state.memory_warning)
+        if spec.family == "nemotron":
+            return _generate_nemotron(req, spec)
         # Clear cancellation before reference preparation, and preserve the user's original paths.
         state.phase, state.message = "encoding", "Preparing reference images…"
         prepared = []
@@ -1561,6 +1634,204 @@ def _save_result(result, path):
         result.save(path=path, export_json_metadata=False, overwrite=False)
         return verify_png(path)
     return save_png(result.image, path)
+
+
+def _generate_nemotron(req, spec):
+    from downloads import _snapshot
+    from PIL.PngImagePlugin import PngInfo
+
+    if not downloads.status(spec)["downloaded"]:
+        raise HTTPException(409, f"{spec.name} is not downloaded yet. Download it in the Model Manager.")
+    generator = _snapshot(catalog.NEMOTRON_GGUF_REPO)
+    assets = _snapshot(catalog.NEMOTRON_REPO)
+    if generator is None or assets is None:
+        raise HTTPException(409, f"{spec.name} is missing its pinned files. Download it in the Model Manager.")
+    started = time.monotonic()
+    errors = []
+    completed = []
+    low_memory = bool(req.nemotron_low_memory)
+    streaming = bool(req.nemotron_stream_preview)
+    try:
+        _check_cancel()
+        on_mlx(_unload)
+        _check_cancel()
+        state.phase, state.message = "loading", "Preparing the local Nemotron runtime…"
+        executable = nemotron.runtime(catalog.APP_SUPPORT / "nemotron-runtime", state.offline, _check_cancel)
+        tokenizer = nemotron.prepare_tokenizer(assets)
+        base_seed = req.seed if req.seed is not None else random.randint(0, 2**31 - 1)
+        seeds = [(base_seed + index) % (2**32 - 1) for index in range(req.count)]
+        state.phase, state.message = "loading", f"Loading {spec.name}…"
+        state.image_index = 1
+        decoder_path = assets / catalog.NEMOTRON_DECODER
+        decoder = None
+        preview_task = None
+        preview_due = 0.0
+        preview_wave = None
+        preview_sizes = ()
+        section_preview = None
+        sampling_message = ""
+
+        def ready(slots):
+            nonlocal sampling_message
+            state.phase = "sampling"
+            sampling_message = "Generating image tokens…" if slots == 1 else f"Generating up to {slots} images at a time…"
+            state.message = sampling_message
+
+        def progress(done, total):
+            state.step, state.total_steps = done, total
+
+        def warm_preview_decoder():
+            nonlocal decoder
+            try:
+                decoder = nemotron.load_decoder(decoder_path)
+            except Exception:
+                log.warning("Nemotron could not prepare the preview decoder", exc_info=True)
+
+        def render_preview(grids, sections):
+            nonlocal decoder
+            start = time.monotonic()
+            if decoder is None:
+                decoder = nemotron.load_decoder(decoder_path)
+            if sections is None:
+                jpeg = nemotron.preview_jpeg(decoder, grids, req.width, req.height)
+                sizes = tuple(grid[1][0] if grid else 0 for grid in grids)
+            else:
+                jpeg, sizes = sections.render(decoder, grids)
+            seconds = time.monotonic() - start
+            log.info("Nemotron live preview for %d images took %.2f seconds", len(grids), seconds)
+            return jpeg, seconds, sizes
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="nemotron-preview") as worker:
+            if streaming and state.live_preview and _pressure_level() != "critical":
+                # Prepare the memory-mapped decoder while llama.cpp starts and reads the prompt.
+                worker.submit(warm_preview_decoder)
+
+            def preview_tokens(wave, streams):
+                nonlocal preview_task, preview_due, preview_wave, preview_sizes, section_preview
+                if state.image_index != wave + 1:
+                    state.preview = None
+                    state.image_index = wave + 1
+                    preview_due = 0.0
+                if preview_task is not None:
+                    if not preview_task.done():
+                        return
+                    try:
+                        jpeg, seconds, preview_sizes = preview_task.result()
+                        if preview_wave == wave:
+                            if state.live_preview and not state.cancel.is_set():
+                                state.preview = jpeg
+                                state.preview_step = state.step
+                                state.preview_id += 1
+                            preview_due = max(preview_due, time.monotonic() + (1.5 if streaming else 4) * seconds)
+                    except Exception:
+                        log.warning("Nemotron could not render a partial preview", exc_info=True)
+                        preview_due = time.monotonic() + 25
+                    finally:
+                        preview_task = None
+                now = time.monotonic()
+                if not state.live_preview:
+                    state.message = sampling_message
+                    return
+                if now < preview_due:
+                    return
+                if _pressure_level() == "critical":
+                    state.message = "Generating image tokens. Live preview paused for memory."
+                    preview_due = now + 5
+                    return
+                state.message = sampling_message
+                rows = req.height // nemotron.PATCH_SIZE
+                columns = req.width // nemotron.PATCH_SIZE
+                if streaming:
+                    grids = [nemotron.preview_codes(tokens[:], req.width, req.height) for tokens in streams]
+                    sizes = tuple(map(len, grids))
+                else:
+                    # Balanced previews decode the whole prefix, so cap their height and stop near the end.
+                    near_end = rows * (columns + 1) * 0.85
+                    if preview_wave == wave and all(len(tokens) >= near_end for tokens in streams):
+                        return
+                    preview_height = max(1, rows * 3 // 4) * nemotron.PATCH_SIZE
+                    grids = [nemotron.preview_grid(tokens[:], req.width, preview_height) for tokens in streams]
+                    sizes = tuple(grid[1][0] if grid else 0 for grid in grids)
+                previous = preview_sizes if wave == preview_wave else (0,) * len(sizes)
+                advance = 1 if streaming else (max(1, rows // 10) if any(previous) else min(rows, max(3, rows // 20)))
+                if (not streaming and not all(sizes)) or max(new - old for new, old in zip(sizes, previous)) < advance:
+                    return
+                if streaming and preview_wave != wave:
+                    section_preview = nemotron.BlockPreview(len(grids), req.width, req.height)
+                preview_due, preview_wave = now + (1.2 if streaming else 8), wave
+                preview_task = worker.submit(render_preview, grids, section_preview)
+
+            samples = nemotron.sample_batch(
+                executable, generator / catalog.NEMOTRON_GGUF, tokenizer, req.prompt, req.width, req.height,
+                seeds, _check_cancel, ready, progress, on_preview=preview_tokens,
+                low_memory=low_memory,
+            )
+        _check_cancel()
+        state.preview = None
+        state.image_index = 1
+        state.step, state.total_steps = 0, 1
+        state.phase, state.message = "decoding", "Decoding Nemotron images…"
+        out_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d")
+        ready_images = []
+        for seed, sample in zip(seeds, samples):
+            _check_cancel()
+            if isinstance(sample, Exception):
+                errors.append(f"Seed {seed}: {_friendly_error(sample)}")
+                continue
+            tokens, elapsed = sample
+            try:
+                grid = nemotron.image_grid(tokens, req.width, req.height)
+            except RuntimeError as error:
+                errors.append(f"Seed {seed}: {_friendly_error(error)}")
+                continue
+            ready_images.append((seed, len(tokens), elapsed, grid))
+        decode_started = time.monotonic()
+        images = []
+        if ready_images:
+            if decoder is None:
+                decoder = nemotron.load_decoder(decoder_path)
+            try:
+                images = nemotron.decode_final(decoder, [item[3] for item in ready_images], low_memory=low_memory)
+            finally:
+                decoder = None
+                nemotron.release_pixel_cache()
+        decode_seconds = time.monotonic() - decode_started
+        log.info("Nemotron final pixel decode for %d images took %.2f seconds", len(images), decode_seconds)
+        state.phase, state.message = "saving", "Saving Nemotron images…"
+        for (seed, token_count, elapsed, _), image in zip(ready_images, images):
+            with image:
+                _check_cancel()
+                path = unique_path(out_dir / f"{datetime.now().strftime('%H%M%S')}_{seed}_nemotron.png")
+                pnginfo = None
+                if state.embed_metadata:
+                    pnginfo = PngInfo()
+                    pnginfo.add_text("prompt", req.prompt)
+                    pnginfo.add_text("model", spec.id)
+                    pnginfo.add_text("seed", str(seed))
+                save_png(image, path, pnginfo)
+            seconds = round(elapsed + decode_seconds, 1)
+            atomic_json(path.with_suffix(".json"), {
+                **req.model_dump(), "seed": seed, "seconds": seconds,
+                "effective": {
+                    "quantize": 4, "width": req.width, "height": req.height, "engine": "llama.cpp",
+                    "engine_version": nemotron.BUILD, "revision": catalog.NEMOTRON_REVISIONS[catalog.NEMOTRON_GGUF_REPO],
+                    "nemotron_low_memory": low_memory, "nemotron_stream_preview": streaming,
+                    "decoder_revision": catalog.NEMOTRON_REVISIONS[catalog.NEMOTRON_REPO],
+                    "generated_tokens": token_count,
+                },
+            })
+            completed.append({"path": str(path), "seed": seed, "seconds": seconds})
+    except StopImageGenerationException:
+        state.cancel.set()
+    except Exception as error:
+        log.exception("Nemotron generation failed")
+        errors.append(_friendly_error(error))
+        _clear_exception_frames(error)
+    finally:
+        state.images_done = completed
+        state.job_low_memory = False
+    return {"images": list(state.images_done), "cancelled": state.cancel.is_set(),
+            "seconds": round(time.monotonic() - started, 1), "error": "\n".join(errors) or None}
 
 
 def _generate(req: GenerateRequest, spec: catalog.ModelSpec, image_paths: list[str], image_mode: str) -> dict:
@@ -1651,7 +1922,9 @@ def _generate_cloud(req: GenerateRequest, spec: catalog.ModelSpec, image_paths: 
                         guidance=req.guidance if spec.supports_guidance else None, quality=req.quality,
                         complexity=req.complexity, output_format=req.output_format or "png",
                         frame_count=req.frame_count, frame_duration_ms=req.frame_duration_ms,
-                        gif_auto_size=req.gif_auto_size, markup_path=req.markup_path)
+                        gif_auto_size=req.gif_auto_size, markup_path=req.markup_path,
+                        flux_mode=req.flux_mode, google_size=req.google_size, google_background=req.google_background,
+                        mask_path=req.mask_path)
         for i in range(req.count):
             _check_cancel()
             seed = base_seed + i
@@ -1745,6 +2018,7 @@ def _cost_options(req) -> dict:
     gif = req.output_format == "gif"
     return {"output_format": req.output_format if req.output_format not in (None, "png") else None,
             "frame_count": req.frame_count, "complexity": req.complexity,
+            "flux_mode": req.flux_mode, "google_size": req.google_size,
             "gif_auto_size": req.gif_auto_size if gif else None}
 
 
@@ -1887,8 +2161,15 @@ def _exit_when_parent_dies(parent_pid: int):
     while True:
         time.sleep(2)
         if os.getppid() != parent_pid:
+            nemotron.stop_active()
             downloads.cancel_all()
             os._exit(0)
+
+
+class StudioServer(uvicorn.Server):
+    def handle_exit(self, sig, frame):
+        state.cancel.set()
+        super().handle_exit(sig, frame)
 
 
 def _serve(port):
@@ -1902,7 +2183,7 @@ def _serve(port):
         sys.exit(98)
     try:
         config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-        uvicorn.Server(config).run(sockets=[bound])
+        StudioServer(config).run(sockets=[bound])
     finally:
         bound.close()
 

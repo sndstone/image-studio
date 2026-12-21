@@ -69,6 +69,8 @@ struct GenerateRequest: Codable, Hashable {
     var enhance_prompt: Bool? = nil
     var loras: [LoraSetting]? = nil
     var keep_loaded: Bool? = nil
+    var nemotron_low_memory: Bool? = nil
+    var nemotron_stream_preview: Bool? = nil
     // GPT Image
     var quality: String? = nil
     var complexity: String? = nil
@@ -77,6 +79,9 @@ struct GenerateRequest: Codable, Hashable {
     var frame_duration_ms: Int? = nil
     var gif_auto_size: Bool? = nil
     var markup_path: String? = nil
+    var google_size: String? = nil
+    var google_background: String? = nil
+    var flux_mode: String? = nil
 }
 
 /// Expected duration learned from earlier runs on this Mac.
@@ -88,6 +93,7 @@ struct Estimate: Decodable, Equatable {
     var passes: Int
     var cost_usd: Double? = nil  // cloud models: one image
     var cost_basis: String? = nil  // list | history | none
+    var peak_gb: Double? = nil
 }
 
 struct StorageItem: Decodable, Identifiable, Hashable {
@@ -210,13 +216,23 @@ struct ModelInfo: Decodable, Identifiable, Hashable {
     var own_bytes: Int?
     var cloud_provider: String?  // runs on this provider's servers; status.downloaded then means "has an API key"
     var supports_seed: Bool?
+    var google_sizes: [String]?
+    var google_aspects: [String]?
     var cloud_formats: [String]?
     var cloud_qualities: [String]?
     var cloud_complexity: Bool?
     var supports_markup: Bool?
 
     var isCloud: Bool { cloud_provider != nil }
+    func supportedGoogleSize(_ size: String?) -> String? {
+        guard let size, google_sizes?.contains(size) == true else { return nil }
+        return size
+    }
+
+    var isNanoBanana3: Bool { id == "cloud-gemini-nano-banana-3" }
+    var isFlux31: Bool { id == "cloud-flux-3.1-image" }
     var isTool: Bool { tool == true }
+    var isNemotron: Bool { family == "nemotron" }
 
     var downloadBytes: Int? { status.bytes_total }
     var usesGuidance: Bool { supports_guidance != false }
@@ -294,7 +310,7 @@ final class Backend {
     }
 
     /// Bump together with RUNTIME_VERSION in setup.sh when the Python dependencies change.
-    static let runtimeVersion = "4"
+    static let runtimeVersion = "5"
 
     static var isRuntimeInstalled: Bool {
         let marker = runtimeDir.appendingPathComponent("runtime-version")
@@ -422,6 +438,15 @@ final class Backend {
         try JSONDecoder().decode(Estimate.self, from: try await post("/estimate", body: request))
     }
 
+    func resolutionEstimates(_ request: GenerateRequest, choices: [ResolutionChoice]) async throws -> [Estimate] {
+        struct Batch: Encodable {
+            let request: GenerateRequest
+            let choices: [ResolutionChoice]
+        }
+        let data = try await post("/estimate/resolutions", body: Batch(request: request, choices: choices))
+        return try JSONDecoder().decode([Estimate].self, from: data)
+    }
+
     func setIdleUnload(minutes: Int) async throws {
         _ = try await post("/settings", body: ["idle_unload_minutes": minutes])
     }
@@ -478,10 +503,20 @@ final class Backend {
         return try JSONDecoder().decode(CloudBatchResponse.self, from: try await post("/generate/cloud-batch", body: Body(requests: requests)))
     }
 
-    func comparePlan(models: [String], width: Int, height: Int, quantize: Int, quality: String, complexity: String) async throws -> ComparePlan {
-        struct Body: Encodable { var models: [String]; var width: Int; var height: Int; var quantize: Int; var quality: String; var complexity: String }
+    func comparePlan(dimensions: [String: [Int]], quantize: Int, quality: String, complexity: String,
+                     googleSize: String?, fluxMode: String) async throws -> ComparePlan {
+        struct Body: Encodable {
+            var models: [String]
+            var dimensions: [String: [Int]]
+            var quantize: Int
+            var quality: String
+            var complexity: String
+            var google_size: String?
+            var flux_mode: String
+        }
         return try JSONDecoder().decode(ComparePlan.self, from: try await post("/compare/plan", body: Body(
-            models: models, width: width, height: height, quantize: quantize, quality: quality, complexity: complexity)))
+            models: Array(dimensions.keys), dimensions: dimensions, quantize: quantize, quality: quality,
+            complexity: complexity, google_size: googleSize, flux_mode: fluxMode)))
     }
 
     /// After images leave the library: drops their cost entries and cached copies.

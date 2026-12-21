@@ -42,29 +42,6 @@ extension AppModel {
         }
     }
 
-    func normalizedDimensions(for model: ModelInfo) -> (Int, Int) {
-        let multiple = max(1, model.size_multiple)
-        let minimum = ((256 + multiple - 1) / multiple) * multiple
-        var w = max(minimum, min(2048, width) / multiple * multiple)
-        var h = max(minimum, min(2048, height) / multiple * multiple)
-        let cap = (model.max_megapixels ?? 2.0) * 1_000_000
-        if Double(w * h) > cap {
-            let ratio = sqrt(cap / Double(w * h))
-            w = max(minimum, Int(Double(w) * ratio) / multiple * multiple)
-            h = max(minimum, Int(Double(h) * ratio) / multiple * multiple)
-            while Double(w * h) > cap && (w > minimum || h > minimum) {
-                if w >= h && w > minimum { w -= multiple } else if h > minimum { h -= multiple } else { w -= multiple }
-            }
-        }
-        return (w, h)
-    }
-
-    func normalizeSize() {
-        guard !restoringSettings else { return }
-        guard let model = currentModel else { width = min(2048, max(256, width)); height = min(2048, max(256, height)); return }
-        (width, height) = normalizedDimensions(for: model)
-    }
-
     func saveGenerationSettings(model id: String) {
         guard !restoringSettings, booted, let info = models.first(where: { $0.id == id }) else { return }
         if let data = try? JSONEncoder().encode(makeRequest(for: info)),
@@ -80,11 +57,16 @@ extension AppModel {
             json["guidance"] = guidance
             json["image_mode"] = imageMode
             json["fast"] = fast
+            json["nemotron_low_memory"] = nemotronLowMemory
+            json["nemotron_stream_preview"] = nemotronStreamPreview
             json["enhance_prompt"] = enhancePrompt
             json["mask_path"] = maskPath?.path
             json["auto_mask"] = autoMask
             json["markup_path"] = markupPath?.path
             json["quality"] = openaiQuality
+            json["google_size"] = googleSize
+            json["google_background"] = googleBackground
+            json["flux_mode"] = fluxMode
             json["complexity"] = openaiComplexity
             json["output_format"] = outputFormat
             json["frame_count"] = gifFrameCount
@@ -92,7 +74,10 @@ extension AppModel {
             json["gif_auto_size"] = gifAutoSize
             json["ui_seed"] = seed
             json["ui_random_seed"] = randomSeed
-            json["ui_auto_size"] = autoSize
+            json["ui_auto_size"] = referenceSizing != .off
+            json["ui_reference_sizing"] = referenceSizing.rawValue
+            json["ui_target_pixels"] = resolutionTarget?.pixels
+            json["ui_target_aspect"] = resolutionTarget?.aspect
             json["ui_size_reference"] = sizeReference
             json["ui_size_reference_auto"] = sizeReferenceIsAuto
             json["ui_selected_path"] = selected?.url.path
@@ -127,24 +112,47 @@ extension AppModel {
         let wasRestoring = restoringSettings
         restoringSettings = true
         restoreSettings(json)
+        if currentModel?.isNemotron == true {
+            count = 1
+            json["count"] = count
+        }
         if let value = json["ui_seed"] as? Int { seed = value }
         if let value = json["ui_random_seed"] as? Bool { randomSeed = value }
-        autoSize = json["ui_auto_size"] as? Bool ?? false
+        referenceSizing = (json["ui_reference_sizing"] as? String).flatMap(ReferenceSizing.init)
+            ?? (json["ui_auto_size"] as? Bool == true ? .shape : .off)
         if let path = json["ui_selected_path"] as? String, FileManager.default.fileExists(atPath: path) {
             let url = URL(fileURLWithPath: path)
             let settings = Self.settingsJSON(at: url)
             selected = HistoryItem(url: url, seed: settings?["seed"] as? Int ?? 0, seconds: settings?["seconds"] as? Double ?? 0)
         }
         restoringSettings = wasRestoring
+        if referenceSizing == .original { matchReferenceSize() }
         normalizeSize()
         if let saved = try? JSONSerialization.data(withJSONObject: json) {
             defaults.set(saved, forKey: "generation.session")
         }
     }
 
+    func openGeneralSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        openSettingsWindow?()
+        // A tab selected before the window exists is ignored on first open.
+        Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            settingsTab = "general"
+        }
+    }
+
     func resetModelDefaults() {
         applyModelDefaults()
+        if currentModel?.isNemotron == true {
+            nemotronLowMemory = false
+            nemotronStreamPreview = false
+        }
         openaiQuality = "auto"
+        googleSize = nil
+        googleBackground = "AUTO"
+        fluxMode = "quality"
         openaiComplexity = "high"
         outputFormat = "png"
         gifFrameCount = 9

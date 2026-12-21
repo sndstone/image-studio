@@ -40,7 +40,9 @@ VIGGLE_REPO = "Viggle/Qwen-Image-2.1-viggle-turbo"
 VIGGLE_LORA = "Qwen-Image-2.1-viggle-turbo-v0.3-6step-lora-r128.safetensors"
 # abenzerps' "UC" files are bit-for-bit bf16(Qwen-Image 2.1 + this LoRA at scale 1.0), so the LoRA on the
 # base we already have gives the same model without another 4-15 GB download.
-UNCENSORED_REPO = "abenzerps/Qwen-Image-2.1-Uncensored-Quantized"
+# The original repo was renamed to Turbo-Quantized and removed the uncensored LoRA.
+# This mirror preserves the original file (SHA256 00ee2cb7f00a37b097640c1880ed0d17e368e30599f34bb348fee0e8c2cc4ca1).
+UNCENSORED_REPO = "JoyFusionAI/Qwen-Image-2.1-Uncensored-LoRA"
 UNCENSORED_LORA = "qwen-image-2.1-uncensored-lora.safetensors"
 ZIMAGE_REPO = "Tongyi-MAI/Z-Image-Turbo"
 # The GGUF replaces the official 24.6 GB fp32 transformer; the text encoder and VAE come from Tongyi.
@@ -53,6 +55,21 @@ ZIMAGE_PATTERNS = [
 ZIMAGE_GGUF = ("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q8_0.gguf")
 CONVERTED_DIR = APP_SUPPORT / "converted"
 SEEDVR2_REPO = "numz/SeedVR2_comfyUI"
+NEMOTRON_REPO = "nvidia/Nemotron-Labs-Image-30B-A3B"
+NEMOTRON_GGUF_REPO = "wiz0floyd/Nemotron-Labs-Image-30B-A3B-GGUF"
+NEMOTRON_GGUF = "Nemotron-Labs-Image-30B-A3B-Q4_0.gguf"
+NEMOTRON_REVISIONS = {
+    NEMOTRON_REPO: "64f7f6d863abad9ab265063b27470429c701041e",
+    NEMOTRON_GGUF_REPO: "3745879aca1be814951ee332d738073d0528c74d",
+}
+NEMOTRON_DECODER = "Nemotron-Labs-Image-Tokenizer"
+NEMOTRON_FILES = [
+    "config.json", "chat_template.jinja", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+    "tokenization_unitron_lazy_vision.py", "unitron_extension_manifest.json",
+    *(f"{NEMOTRON_DECODER}/{name}" for name in (
+        "config.json", "configuration_l24sq_vit.py", "modeling_l24sq_vit.py", "model.safetensors",
+    )),
+]
 # mflux-saved FLUX.3 klein checkpoints (transformer, text encoder and VAE in one repo each), so the BF16 and
 # the 8-bit version are independent downloads. BFL's own repo holds diffusers + BFL layouts (~43 GB).
 FLUX3_PATTERNS = [
@@ -101,7 +118,7 @@ class Source:
 class ModelSpec:
     id: str
     name: str
-    family: str  # flux2 | flux3 | qwen21 | krea2 | zimage | seedvr2 (upscaler) | cloud
+    family: str  # flux2 | flux3 | qwen21 | krea2 | zimage | seedvr2 (upscaler) | nemotron | cloud
     mflux_name: str  # mflux registry alias used for ModelConfig
     released: str
     license: str
@@ -157,14 +174,17 @@ class ModelSpec:
 
     def __post_init__(self):
         if self.family != "cloud":
-            self.max_megapixels = {"qwen21": 1.6, "flux3": 1.6, "krea2": 1.3, "seedvr2": 4.5}.get(self.family, 2.0)
+            self.max_megapixels = {
+                "qwen21": 1.6, "flux3": 1.6, "krea2": 1.3, "seedvr2": 4.5, "nemotron": 1.05,
+            }.get(self.family, 2.0)
         if self.family == "flux2" and "9b" in self.mflux_name:
             self.max_megapixels = 1.6
-        self.supports_mask = self.supports_enhance = self.family == "qwen21"
+        self.supports_enhance = self.family == "qwen21"
+        self.supports_mask = self.supports_mask or self.family == "qwen21"
         self.supports_step_cache = self.family == "qwen21" and self.default_steps == 40
         # A saved copy of a pre-quantized download would only duplicate it; FLUX.3 offers both precisions
         # as their own downloads instead.
-        self.optimizable = not self.tool and self.family not in ("flux3", "cloud")
+        self.optimizable = not self.tool and self.family not in ("flux3", "nemotron", "cloud")
 
     def passes_per_step(self, guidance: float) -> int:
         """Guidance runs a second (negative) model pass per step: mflux does it for guidance > 1, and for
@@ -175,8 +195,14 @@ class ModelSpec:
             return 2 if guidance != 1 else 1
         return 2 if guidance > 1 else 1
 
+    @property
+    def google_sizes(self) -> tuple[str, ...]:
+        return GOOGLE_SIZES.get(self.cloud_model, ())
+
     def to_json(self) -> dict:
         data = asdict(self)
+        if self.cloud_provider == "google":
+            data["google_sizes"] = self.google_sizes
         data["sources"] = [asdict(s) for s in self.sources]
         data["double_pass_when"] = (
             "never" if not self.supports_guidance or self.family == "cloud" else "guidance!=1" if self.family == "krea2" else "guidance>1"
@@ -328,6 +354,17 @@ CATALOG: list[ModelSpec] = [
         gguf=ZIMAGE_GGUF,
     ),
     ModelSpec(
+        id="nemotron-image-q4", name="Nemotron Labs Image (Q4_0)", family="nemotron", mflux_name="",
+        released="Nov 2026", license="NVIDIA License (non-commercial research and evaluation)",
+        commercial=False, gated=False,
+        description="NVIDIA's autoregressive text-to-image model with live previews and shared generation batches. "
+                    "About 21.5 GB on disk.",
+        sources=[Source(NEMOTRON_GGUF_REPO, [NEMOTRON_GGUF]), Source(NEMOTRON_REPO, NEMOTRON_FILES)],
+        edit="none", max_refs=0, default_steps=1, default_guidance=1.0, fixed_steps=True,
+        supports_guidance=False, quant_options=[4], default_quant=4, stored_quant=4,
+        memory_gb={"4": 24.0}, is_new=True,
+    ),
+    ModelSpec(
         id="seedvr2-3b", name="SeedVR2 Upscaler (3B)", family="seedvr2", mflux_name="seedvr2-3b",
         released="2025-06-05", license="Apache 2.0", commercial=True, gated=False,
         description="Upscales a result 2x with ByteDance's one-step diffusion upscaler, adding real detail "
@@ -355,7 +392,7 @@ def _cloud(provider, license, group, group_description, cloud_model, variant, de
            max_megapixels, **options) -> ModelSpec:
     return ModelSpec(
         id=f"cloud-{cloud_model}", name=f"{variant} (API)" if provider == "bfl" else f"{group} {variant}", family="cloud", mflux_name="",
-        released="", license=license, commercial=True, gated=False, description=description, sources=[],
+        released=options.pop("released", ""), license=license, commercial=True, gated=False, description=description, sources=[],
         edit="multi", max_refs=max_refs, default_steps=options.pop("default_steps", 1),
         default_guidance=options.pop("default_guidance", 1.0), image_modes=["reference"],
         fixed_steps=options.pop("fixed_steps", True), supports_guidance=options.pop("supports_guidance", False),
@@ -363,10 +400,21 @@ def _cloud(provider, license, group, group_description, cloud_model, variant, de
         max_megapixels=max_megapixels, cloud_provider=provider, cloud_model=cloud_model, **options)
 
 
+NANO_BANANA_3 = "gemini-nano-banana-3"
+# Named output sizes supported by the adapter. Lite only takes an aspect ratio.
+GOOGLE_SIZES = {
+    NANO_BANANA_3: ("1K", "2K", "4K", "8K"),
+    "gemini-nano-banana-2.1": ("1K", "2K"),
+    "gemini-3.1-flash-image": ("1K", "2K"),
+    "gemini-3-pro-image": ("1K", "2K"),
+}
+FLUX_31 = "flux-3.1-image"
+
 _NANO_BANANA = dict(
     provider="google", license="Google API terms", group="Nano Banana", max_megapixels=4.2, supports_seed=False,
+    size_multiple=1,
     group_description="Google's Gemini image models, run in the cloud with your API key: strong at editing and at "
-                      "text in images. The size picks the nearest shape Gemini offers, at 1K or 2K.",
+                      "text in images. The size picks the nearest shape Gemini offers.",
 )
 _GPT_IMAGE = dict(
     provider="openai", license="OpenAI API terms", group="GPT Image", max_refs=16, max_megapixels=3.68,
@@ -385,12 +433,15 @@ _FLUX_API = dict(
 )
 # Models are checked against each provider's docs; IDs change, so Settings → Cloud reports any no longer listed.
 CLOUD_MODELS: list[ModelSpec] = [
+    _cloud(**_NANO_BANANA, cloud_model=NANO_BANANA_3, variant="3", released="2026-12-08", is_new=True,
+           description="Up to 14 reference images, transparent backgrounds, painted masks and output up to 8K.",
+           max_refs=14, supports_mask=True),
     _cloud(**_NANO_BANANA, cloud_model="gemini-nano-banana-2.1", variant="2.1",
-           description="Google's newest and recommended image model; up to 14 reference images.", max_refs=14),
+           description="General generation and editing with up to 14 reference images.", max_refs=14),
     _cloud(**_NANO_BANANA, cloud_model="gemini-3.1-flash-image", variant="2",
            description="Fast general model; up to 14 reference images.", max_refs=14),
     _cloud(**_NANO_BANANA, cloud_model="gemini-3-pro-image", variant="Pro",
-           description="Highest fidelity for up to 14 reference images.", max_refs=14),
+           description="High fidelity for up to 14 reference images.", max_refs=14),
     _cloud(**_NANO_BANANA, cloud_model="gemini-3.1-flash-lite-image", variant="2 Lite",
            description="Cheapest; not meant for several reference images.", max_refs=3),
     _cloud(**_GPT_IMAGE_26, cloud_model="gpt-image-2.6-sunburst", variant="2.6 Sunburst",
@@ -403,8 +454,11 @@ CLOUD_MODELS: list[ModelSpec] = [
            description="For fast, high-quality everyday images."),
     _cloud(**_GPT_IMAGE, cloud_model="gpt-image-2", variant="2",
            description="The previous generation."),
+    _cloud(**{**_FLUX_API, "max_megapixels": 16.82}, cloud_model=FLUX_31, variant="FLUX 3.1 Image",
+           released="2026-12-03", is_new=True, max_refs=10, supports_seed=False, size_multiple=1, supports_mask=True,
+           description="Fast or Quality mode, up to 4096 × 4096. Use up to 10 references, or 9 with a painted mask."),
     _cloud(**_FLUX_API, cloud_model="flux-3-image", variant="FLUX.3 Image", max_refs=10, supports_seed=False,
-           description="BFL's top FLUX.3 model; up to 10 reference images."),
+           description="Previous FLUX 3 generation with up to 10 reference images."),
     _cloud(**_FLUX_API, cloud_model="flux-3-image-klein", variant="FLUX.3 klein", max_refs=10, default_steps=16,
            description="FLUX.3 klein on BFL's servers, 16 steps; up to 10 reference images."),
     _cloud(**_FLUX_API, cloud_model="flux-2-max", variant="FLUX.2 max", max_refs=8,

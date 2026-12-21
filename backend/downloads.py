@@ -19,7 +19,7 @@ from pathlib import Path
 from huggingface_hub import HfApi, scan_cache_dir
 from huggingface_hub.constants import HF_HUB_CACHE
 
-from catalog import APP_SUPPORT, ModelSpec, Source, all_models
+from catalog import APP_SUPPORT, NEMOTRON_REVISIONS, ModelSpec, Source, all_models
 
 MANIFEST_FILE = APP_SUPPORT / "manifests.json"
 WORKER = Path(__file__).with_name("download_worker.py")
@@ -53,6 +53,8 @@ def _repo_dir(repo: str) -> Path:
 def _revision(repo: str) -> str | None:
     """The commit mflux loads a built-in repo from (mflux 0.23+ pins them and ignores other snapshots);
     None for unpinned repos, which use main."""
+    if repo in NEMOTRON_REVISIONS:
+        return NEMOTRON_REVISIONS[repo]
     try:
         from mflux.models.common.resolution.model_revisions import ModelRevisions
     except ImportError:
@@ -130,6 +132,18 @@ def source_progress(repo: str, patterns: list[str]) -> tuple[int, int | None, bo
     files = manifest(repo, patterns, cached_only=True)
     snap = _snapshot(repo)
     if files is None:
+        if repo in NEMOTRON_REVISIONS:
+            # These manifests use only literal filenames. Check the pinned snapshot even offline.
+            present, count = 0, 0
+            for name in patterns if snap is not None else ():
+                try:
+                    info = (snap / name).stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    present += info.st_size
+                    count += 1
+            return present, None, count == len(patterns) and count > 0
         # Offline and never seen: fall back to "does mflux consider it complete".
         from mflux.models.common.resolution.path_resolution import PathResolution
 

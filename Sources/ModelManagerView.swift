@@ -385,7 +385,7 @@ struct ModelActions: View {
                 if info.loaded {
                     Button("Unload") { model.unloadModel() }
                         .help("Free the memory this model uses")
-                } else if !info.isTool {
+                } else if !info.isTool && !info.isNemotron {
                     Button("Load") { model.loadModel(info) }
                         .help("Load into memory now so the first image starts faster")
                         .disabled(model.isGenerating)

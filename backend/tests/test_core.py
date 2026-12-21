@@ -62,11 +62,45 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(spec.supports_mask, spec.family == "qwen21")
                 self.assertEqual(spec.supports_enhance, spec.family == "qwen21")
                 self.assertEqual(spec.supports_step_cache, spec.family == "qwen21" and spec.default_steps == 40)
-                self.assertEqual(spec.optimizable, not spec.tool and spec.family != "flux3")
+                self.assertEqual(spec.optimizable, not spec.tool and spec.family not in ("flux3", "nemotron"))
                 if spec.stored_quant is not None:
                     self.assertEqual(spec.quant_options, [spec.stored_quant])
         self.assertEqual(catalog.get("flux2-klein-9b").max_megapixels, 1.6)
         self.assertEqual(catalog.get("krea-2-turbo").max_megapixels, 1.3)
+
+    def test_nemotron_batch_publishes_pngs_in_seed_order(self):
+        req = self.req(model="nemotron-image-q4", seed=41, count=2, guidance=3, nemotron_low_memory=True,
+                       image_paths=["ignored.png"], lora_path="ignored.safetensors")
+        image_paths = [self.root / "generator", self.root / "assets"]
+        samples = [([1, 2], 10.1), ([3, 4], 10.2)]
+        with patch.object(server, "OUTPUT_ROOT", self.root), \
+             patch.object(server.downloads, "status", return_value={"downloaded": True}), \
+             patch.object(downloads, "_snapshot", side_effect=image_paths), \
+             patch.object(server.nemotron, "runtime", return_value=self.root / "llama-server"), \
+             patch.object(server.nemotron, "prepare_tokenizer"), \
+             patch.object(server.nemotron, "sample_batch", return_value=samples) as batch, \
+             patch.object(server.nemotron, "load_decoder"), \
+             patch.object(server.nemotron, "image_grid", side_effect=lambda tokens, *size: tokens), \
+             patch.object(server.nemotron, "release_pixel_cache"), \
+             patch.object(server.nemotron, "decode_final", side_effect=lambda decoder, grids, *, low_memory: [
+                 Image.new("RGB", (1024, 1024)) for grid in grids
+             ]) as decode:
+            result = server.generate(req)
+        self.assertIsNone(result["error"])
+        self.assertEqual(batch.call_args.args[6], [41, 42])
+        self.assertTrue(batch.call_args.kwargs["low_memory"])
+        decode.assert_called_once()
+        self.assertEqual(decode.call_args.args[1], [[1, 2], [3, 4]])
+        self.assertTrue(decode.call_args.kwargs["low_memory"])
+        self.assertEqual([item["seed"] for item in result["images"]], [41, 42])
+        self.assertEqual(server.state.images_done, result["images"])
+        for item in result["images"]:
+            path = Path(item["path"])
+            self.assertEqual(core.verify_png(path), (1024, 1024))
+            meta = json.loads(path.with_suffix(".json").read_text())
+            self.assertEqual((meta["loras"], meta["image_paths"], meta["guidance"]), ([], [], 1.0))
+            self.assertEqual(meta["effective"]["engine"], "llama.cpp")
+            self.assertTrue(meta["effective"]["nemotron_low_memory"])
 
     def test_flux3_precisions_are_separate_downloads(self):
         int8, int4, bf16 = (catalog.get(f"flux3-klein-{p}") for p in ("int8", "int4", "bf16"))
@@ -359,6 +393,23 @@ class CoreTests(unittest.TestCase):
             # No low-memory run of this kind yet: the normal-mode peak is the safe upper bound.
             self.assertEqual(timings.measured_peak_gb("m", 4, kind="text", low_memory=True), 9.0)
             self.assertEqual(timings.measured_peak_gb("m", 4, 2.0, kind="text"), 10.5)
+
+    def test_resolution_estimates_use_one_snapshot_and_apply_model_limits(self):
+        model = "flux2-klein-4b"
+        batch = server.ResolutionEstimatesRequest(request={"model": model, "quantize": 4}, choices=[
+            {"width": 512, "height": 512}, {"width": 1024, "height": 1024}])
+        with patch.object(timings, "FILE", self.root / "timings.json"):
+            timings.record_peak(model, 4, int(12e9), 1.0)
+            timings.record_generation(model, 4, "text", 4, 1, 1, 0, 4, 1)
+            with patch.object(timings, "_read", wraps=timings._read) as read:
+                small, large = server.resolution_estimates(batch)
+                read.assert_called_once()
+            self.assertLess(small["seconds"], large["seconds"])
+            self.assertLess(small["peak_gb"], large["peak_gb"])
+            self.assertEqual(large["seconds"], server.estimate(batch.request)["seconds"])
+            batch.choices[0].width = 4096
+            with self.assertRaises(HTTPException):
+                server.resolution_estimates(batch)
 
     def test_shared_normalization_endpoints(self):
         bad = self.req(width=2048, height=2048)
@@ -824,7 +875,7 @@ class CoreTests(unittest.TestCase):
     def test_bind_failure_exit_98(self):
         bound = MagicMock()
         bound.bind.side_effect = OSError("Address already in use")
-        with patch.object(server.socket, "socket", return_value=bound), patch.object(server.uvicorn, "Server") as run, \
+        with patch.object(server.socket, "socket", return_value=bound), patch.object(server, "StudioServer") as run, \
              self.assertRaises(SystemExit) as caught:
             server._serve(7861)
         self.assertEqual(caught.exception.code, 98)
@@ -833,7 +884,7 @@ class CoreTests(unittest.TestCase):
 
     def test_serves_reserved_socket(self):
         bound = MagicMock()
-        with patch.object(server.socket, "socket", return_value=bound), patch.object(server.uvicorn, "Server") as run:
+        with patch.object(server.socket, "socket", return_value=bound), patch.object(server, "StudioServer") as run:
             server._serve(7861)
         bound.bind.assert_called_once_with(("127.0.0.1", 7861))
         run.return_value.run.assert_called_once_with(sockets=[bound])

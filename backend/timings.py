@@ -90,8 +90,8 @@ def record_load(model_id: str, quant: int | None, seconds: float) -> None:
 
 
 def estimate(model_id: str, quant: int | None, kind: str, steps: int, passes: int, megapixels: float, refs: int,
-             count: int, needs_load: bool) -> dict:
-    data = _read()
+             count: int, needs_load: bool, data: dict | None = None) -> dict:
+    data = _read() if data is None else data
     gen = data.get("gen", {})
     entry = gen.get(_key(model_id, quant, kind))
     basis = "measured"

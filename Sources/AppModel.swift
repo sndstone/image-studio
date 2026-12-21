@@ -5,23 +5,6 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct AspectPreset: Identifiable, Hashable {
-    var id: String { label }
-    var label: String
-    var width: Int
-    var height: Int
-}
-
-let aspectPresets = [
-    AspectPreset(label: "1:1", width: 1024, height: 1024),
-    AspectPreset(label: "4:3", width: 1152, height: 864),
-    AspectPreset(label: "3:4", width: 864, height: 1152),
-    AspectPreset(label: "3:2", width: 1216, height: 816),
-    AspectPreset(label: "2:3", width: 816, height: 1216),
-    AspectPreset(label: "16:9", width: 1360, height: 768),
-    AspectPreset(label: "9:16", width: 768, height: 1360),
-]
-
 struct HistoryDescription {
     var prompt: String
     var model: String
@@ -97,7 +80,8 @@ struct GalleryItem: Identifiable {
 struct EditorSettingsSnapshot: Equatable {
     var request: GenerateRequest
     var randomSeed: Bool
-    var autoSize: Bool
+    var referenceSizing: ReferenceSizing
+    var resolutionTarget: ResolutionTarget?
     var sizeReference: Int
     var sizeReferenceIsAuto: Bool
     var selectedURL: URL?
@@ -148,32 +132,40 @@ final class AppModel: ObservableObject {
                 sizeReferenceIsAuto = true
                 sizeReference = max(0, references.count - 1)
             }
-            if autoSize, references != oldValue { matchFirstReferenceSize() }
+            if references != oldValue { matchReferenceSize() }
         }
     }
     /// Which image the output's shape follows; automatic selection follows the last reference.
     @Published var sizeReference = 0 {
-        didSet { if !restoringSettings, autoSize, sizeReference != oldValue { matchFirstReferenceSize() }; editorSettingsChanged() }
+        didSet { if sizeReference != oldValue { matchReferenceSize() }; editorSettingsChanged() }
     }
     @Published var sizeReferenceIsAuto = true { didSet { editorSettingsChanged() } }
     @Published var referenceNotice: String?
     @Published var imageMode = "reference" { didSet { editorSettingsChanged() } }  // reference: edit/combine images | init: start from image 1
-    @Published var autoSize = true {
-        didSet { if !restoringSettings, autoSize, autoSize != oldValue { matchFirstReferenceSize() }; editorSettingsChanged() }
+    @Published var referenceSizing: ReferenceSizing = .shape {
+        didSet {
+            if referenceSizing != oldValue { matchReferenceSize() }
+            editorSettingsChanged()
+        }
     }
+    @Published var matchedOriginal: CGSize?
     @Published var modelID = UserDefaults.standard.string(forKey: "modelID") ?? "flux2-klein-4b" {
+        willSet {
+            if booted, modelID != newValue { saveResolutionPreference() }
+        }
         didSet {
             guard modelID != oldValue else { return }
             defer { editorSettingsChanged() }
             UserDefaults.standard.set(modelID, forKey: "modelID")
             guard !restoringSettings else { return }
             applyModelDefaults()
-            normalizeSize()
+            restoreResolutionPreference()
         }
     }
     @Published var quantize: Int = 8 { didSet { editorSettingsChanged() } }  // 0 = full precision
     @Published var negativePrompt = "" { didSet { editorSettingsChanged() } }
     @Published var strength = 0.6 { didSet { editorSettingsChanged() } }  // how much to change the input image
+    @Published var resolutionTarget: ResolutionTarget? { didSet { editorSettingsChanged() } }
     @Published var width = 1024 { didSet { editorSettingsChanged() } }
     @Published var height = 1024 { didSet { editorSettingsChanged() } }
     @Published var steps = 4 { didSet { editorSettingsChanged() } }
@@ -185,6 +177,18 @@ final class AppModel: ObservableObject {
     @Published var loraScale = 1.0 { didSet { editorSettingsChanged() } }
 
     @Published var fast = false { didSet { editorSettingsChanged() } }
+    @Published var nemotronLowMemory = UserDefaults.standard.bool(forKey: "nemotronLowMemory") {
+        didSet {
+            UserDefaults.standard.set(nemotronLowMemory, forKey: "nemotronLowMemory")
+            editorSettingsChanged()
+        }
+    }
+    @Published var nemotronStreamPreview = UserDefaults.standard.bool(forKey: "nemotronStreamPreview") {
+        didSet {
+            UserDefaults.standard.set(nemotronStreamPreview, forKey: "nemotronStreamPreview")
+            editorSettingsChanged()
+        }
+    }
     @Published var enhancePrompt = false { didSet { editorSettingsChanged() } }
     @Published var autoMask = "" { didSet { editorSettingsChanged() } }
     @Published var maskPath: URL? { didSet { editorSettingsChanged() } }
@@ -229,6 +233,9 @@ final class AppModel: ObservableObject {
     @Published var embedMetadata = UserDefaults.standard.bool(forKey: "embedMetadata") { didSet { updateEngineSettings() } }
     @Published var lowMemory = UserDefaults.standard.string(forKey: "lowMemory") ?? "auto" { didSet { updateEngineSettings() } }
     @Published var offline = UserDefaults.standard.bool(forKey: "offline") { didSet { updateEngineSettings() } }
+    @Published var googleSize: String? { didSet { editorSettingsChanged() } }  // nil follows the size fields
+    @Published var googleBackground = "AUTO" { didSet { editorSettingsChanged() } }
+    @Published var fluxMode = "quality" { didSet { editorSettingsChanged() } }
     // GPT Image options. The picks stay when another model can't use them, and apply again on switching back.
     @Published var openaiQuality = UserDefaults.standard.string(forKey: "openaiQuality") ?? "auto" {
         didSet { UserDefaults.standard.set(openaiQuality, forKey: "openaiQuality"); editorSettingsChanged() }
@@ -281,6 +288,7 @@ final class AppModel: ObservableObject {
     @Published var livePreview = UserDefaults.standard.object(forKey: "livePreview") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(livePreview, forKey: "livePreview")
+            if !livePreview { previewImage = nil }
             guard !applyingPreviewStatus else { return }
             if livePreview { previewNote = nil }
             previewSettingsUpdating += 1
@@ -422,7 +430,7 @@ final class AppModel: ObservableObject {
             openSettingsWindow?()
             Task { try? await Task.sleep(for: .milliseconds(150)); settingsTab = tab }
         }
-        if let size = env["IMAGE_STUDIO_TEST_SIZE"].flatMap(Int.init) { width = size; height = size; autoSize = false }
+        if let size = env["IMAGE_STUDIO_TEST_SIZE"].flatMap(Int.init) { width = size; height = size; referenceSizing = .off; resolutionTarget = nil }
         if let ids = env["IMAGE_STUDIO_TEST_COMPARE_MODELS"] {  // types the prompt and runs a comparison
             prompt = env["IMAGE_STUDIO_TEST_PROMPT"] ?? "A red fox in fresh snow"
             compare(modelIDs: ids.components(separatedBy: ","))
@@ -551,6 +559,10 @@ final class AppModel: ObservableObject {
         guard phase == .ready, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard let model = currentModel, model.status.downloaded, !model.isTool else {
             if currentModel?.isCloud == true { openCloudSettings() } else { showModelManager = true }
+            return
+        }
+        if model.isFlux31, maskPath != nil, references.count > 9 {
+            errorMessage = "FLUX 3.1 accepts nine references with a mask. Remove a reference or clear the mask."
             return
         }
         let missing = references.filter { !FileManager.default.fileExists(atPath: $0.path) }
@@ -738,14 +750,14 @@ final class AppModel: ObservableObject {
     func makeRequest(for model: ModelInfo) -> GenerateRequest {
         let openai = model.cloud_provider == "openai"
         let format = effectiveOutputFormat(for: model)
+        let (w, h) = normalizedDimensions(for: model)
         return GenerateRequest(
             prompt: prompt,
             negative_prompt: model.supports_negative && !negativePrompt.isEmpty ? negativePrompt : nil,
             image_paths: model.edit == "none" ? [] : Array(references.prefix(model.max_refs)).map(\.path),
             model: model.id,
             quantize: quantize,  // 0 = full precision; the server maps it to "no quantization"
-            width: normalizedDimensions(for: model).0,
-            height: normalizedDimensions(for: model).1,
+            width: w, height: h,
             steps: min(100, max(1, steps)),
             guidance: min(20, max(0, guidance)),
             strength: model.edit != "none" && !references.isEmpty ? min(0.95, max(0.1, strength)) : nil,
@@ -756,16 +768,21 @@ final class AppModel: ObservableObject {
             lora_scale: loraScale,
             fast: model.supports_step_cache == true && fast,
             mask_path: model.supports_mask == true && !references.isEmpty ? maskPath?.path : nil,
-            auto_mask: model.supports_mask == true && !references.isEmpty && !autoMask.isEmpty ? autoMask : nil,
+            auto_mask: !model.isCloud && model.supports_mask == true && !references.isEmpty && !autoMask.isEmpty ? autoMask : nil,
             enhance_prompt: model.supports_enhance == true && model.edit != "none" && model.max_refs > 0 && !references.isEmpty && enhancePrompt,
             loras: loras,
+            nemotron_low_memory: model.isNemotron ? nemotronLowMemory : nil,
+            nemotron_stream_preview: model.isNemotron ? nemotronStreamPreview : nil,
             quality: !openai ? nil : (model.cloud_qualities ?? []).contains(openaiQuality) ? openaiQuality : "auto",
             complexity: model.cloud_complexity == true ? openaiComplexity : nil,
             output_format: openai ? format : nil,
             frame_count: format == "gif" ? gifFrameCount : nil,
             frame_duration_ms: format == "gif" ? gifFrameDuration : nil,
             gif_auto_size: format == "gif" ? gifAutoSize : nil,
-            markup_path: model.supports_markup == true && !references.isEmpty ? markupPath?.path : nil
+            markup_path: model.supports_markup == true && !references.isEmpty ? markupPath?.path : nil,
+            google_size: model.supportedGoogleSize(googleSize),
+            google_background: model.isNanoBanana3 ? googleBackground : nil,
+            flux_mode: model.isFlux31 ? fluxMode : nil
         )
     }
 
@@ -779,16 +796,19 @@ final class AppModel: ObservableObject {
 
     func refreshEstimate() async {
         guard phase == .ready, let model = currentModel, model.status.downloaded else { estimate = nil; return }
-        estimate = try? await backend.estimate(makeRequest(for: model))
+        let request = makeRequest(for: model)
+        let updated = try? await backend.estimate(request)
+        guard !Task.isCancelled, estimateKey.request == request else { return }
+        estimate = updated
     }
 
     /// Puts a result in as the image to edit, ready for the next instruction.
     func editImage(_ item: HistoryItem) {
         guard item.url.canBeReference else { errorMessage = "OpenAI's and the local models' edits need a pixel image, not an SVG."; return }
         invalidateReferenceImports()
-        autoSize = true  // keep the edited image's size and shape
+        if referenceSizing == .off { referenceSizing = .shape }
         references = [item.url]
-        matchFirstReferenceSize()
+        matchReferenceSize()
         let modes = currentModel?.image_modes ?? ["reference"]
         imageMode = modes.contains("reference") ? "reference" : (modes.first ?? "reference")
         prompt = ""
@@ -848,6 +868,7 @@ final class AppModel: ObservableObject {
 
     func applyModelDefaults() {
         guard let model = currentModel else { return }
+        if model.isNemotron { count = 1 }
         var notes: [String] = []
         if loraPath != nil || !loras.isEmpty {
             notes.append("LoRAs were cleared because they belong to the previous model.")
@@ -1098,20 +1119,6 @@ final class AppModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url { loras.append(LoraSetting(path: url.path, scale: 1)) }
     }
 
-    /// Output size: the chosen reference's shape at about one megapixel.
-    func matchFirstReferenceSize() {
-        guard !restoringSettings, !references.isEmpty else { return }
-        let url = references[min(sizeReference, references.count - 1)]
-        guard let size = Self.displaySize(of: url) else { return }
-        let w = size.width, h = size.height
-        // Keep roughly one megapixel at the reference's aspect ratio.
-        let scale = (1024.0 * 1024.0 / (w * h)).squareRoot()
-        let m = Double(currentModel?.size_multiple ?? 16)
-        width = Int((w * scale / m).rounded() * m)
-        height = Int((h * scale / m).rounded() * m)
-        normalizeSize()
-    }
-
     /// Pixel size as displayed, i.e. with EXIF rotation applied (phone photos are often stored sideways).
     nonisolated static func displaySize(of url: URL) -> CGSize? {
         if url.isSVG { return SVGImages.displaySize(of: url) }
@@ -1174,14 +1181,22 @@ final class AppModel: ObservableObject {
         let wasRestoring = restoringSettings
         restoringSettings = true
         defer { restoringSettings = wasRestoring; editorSettingsChanged() }
-        autoSize = false
         if let v = json["model"] as? String { modelID = v }
+        referenceSizing = .off
+        matchedOriginal = nil
         if let v = json["prompt"] as? String { prompt = v }
         negativePrompt = json["negative_prompt"] as? String ?? ""
         if let v = json["strength"] as? Double { strength = v }
         if let v = json["image_mode"] as? String { imageMode = v }
-        if let v = json["width"] as? Int { width = v }
-        if let v = json["height"] as? Int { height = v }
+        // Providers can deliver a different pixel size. Reuse the requested shape and price tier.
+        let effective = json["effective"] as? [String: Any]
+        if let v = effective?["requested_width"] as? Int ?? json["width"] as? Int { width = v }
+        if let v = effective?["requested_height"] as? Int ?? json["height"] as? Int { height = v }
+        resolutionTarget = nil
+        if let pixels = json["ui_target_pixels"] as? Int, let aspect = json["ui_target_aspect"] as? Double,
+           pixels > 0, aspect.isFinite, aspect > 0 {
+            resolutionTarget = ResolutionTarget(pixels: pixels, aspect: aspect)
+        }
         if let v = json["steps"] as? Int { steps = v }
         if let v = json["guidance"] as? Double { guidance = v }
         quantize = json["quantize"] as? Int ?? 0
@@ -1189,6 +1204,8 @@ final class AppModel: ObservableObject {
         randomSeed = json["seed"] as? Int == nil
         if let v = json["seed"] as? Int { seed = v }
         fast = json["fast"] as? Bool ?? false
+        if let value = json["nemotron_low_memory"] as? Bool { nemotronLowMemory = value }
+        if let value = json["nemotron_stream_preview"] as? Bool { nemotronStreamPreview = value }
         enhancePrompt = json["enhance_prompt"] as? Bool ?? false
         autoMask = json["auto_mask"] as? String ?? ""
         loras = (json["loras"] as? [[String: Any]] ?? []).compactMap { value in
@@ -1208,6 +1225,13 @@ final class AppModel: ObservableObject {
         markupPath = sameFirstImage ? (json["markup_path"] as? String).flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil } : nil
         // A sidecar without these (another provider, or from before they existed) leaves the current picks.
         if let v = json["quality"] as? String { openaiQuality = v }
+        if json["google_background"] is String || currentModel?.google_sizes?.isEmpty == false {
+            googleSize = json["google_size"] as? String
+        }
+        if json["google_background"] is String || currentModel?.isNanoBanana3 == true {
+            googleBackground = json["google_background"] as? String ?? "AUTO"
+        }
+        if let v = json["flux_mode"] as? String { fluxMode = v }
         if let v = json["complexity"] as? String { openaiComplexity = v }
         if let v = json["output_format"] as? String { outputFormat = v }
         if let v = json["frame_count"] as? Int { gifFrameCount = v }

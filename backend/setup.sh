@@ -2,7 +2,7 @@
 # Creates the Python runtime Image Studio uses. Safe to re-run.
 set -euo pipefail
 RUNTIME="${1:-$HOME/Library/Application Support/Image Studio}"
-RUNTIME_VERSION=4  # keep in sync with Backend.runtimeVersion
+RUNTIME_VERSION=5  # keep in sync with Backend.runtimeVersion
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
@@ -40,6 +40,7 @@ uv pip install --python "$RUNTIME/venv/bin/python" -r "$SCRIPT_DIR/requirements.
 "$RUNTIME/venv/bin/python" - <<'PY'
 import mflux, mlx.core, fastapi, uvicorn, starlette, pydantic
 import huggingface_hub, gguf, numpy, PIL, safetensors, transformers, tokenizers
+import torch, einops
 from mflux.models.common.resolution.path_resolution import PathResolution
 from mflux.utils.image_util import ImageUtil
 assert callable(PathResolution._find_complete_cached_snapshot)

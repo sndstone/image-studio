@@ -45,11 +45,14 @@ extension AppModel {
                                       guidance: guidance, strength: strength, image_mode: imageMode, seed: seed, count: count,
                                       lora_path: loraPath?.path, lora_scale: loraScale, fast: fast, mask_path: maskPath?.path,
                                       auto_mask: autoMask, enhance_prompt: enhancePrompt, loras: loras,
+                                      nemotron_low_memory: nemotronLowMemory,
+                                      nemotron_stream_preview: nemotronStreamPreview,
                                       quality: openaiQuality, complexity: openaiComplexity, output_format: outputFormat,
                                       frame_count: gifFrameCount, frame_duration_ms: gifFrameDuration,
-                                      gif_auto_size: gifAutoSize, markup_path: markupPath?.path)
-        return EditorSettingsSnapshot(request: request, randomSeed: randomSeed, autoSize: autoSize,
-                                      sizeReference: sizeReference, sizeReferenceIsAuto: sizeReferenceIsAuto, selectedURL: selected?.url)
+                                      gif_auto_size: gifAutoSize, markup_path: markupPath?.path,
+                                      google_size: googleSize, google_background: googleBackground, flux_mode: fluxMode)
+        return EditorSettingsSnapshot(request: request, randomSeed: randomSeed, referenceSizing: referenceSizing,
+                                      resolutionTarget: resolutionTarget, sizeReference: sizeReference, sizeReferenceIsAuto: sizeReferenceIsAuto, selectedURL: selected?.url)
     }
 
     func editorSettingsChanged() {

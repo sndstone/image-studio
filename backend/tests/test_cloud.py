@@ -33,6 +33,7 @@ class CloudCase(unittest.TestCase):
         self.handler = None
         transport = httpx.MockTransport(self._handle)
         self.patches = [patch.object(cloud, "_transport", transport), patch.object(server, "OUTPUT_ROOT", self.root),
+                        patch.object(server, "REF_CACHE", self.root / "references"),
                         patch.object(costs, "LEDGER", self.root / "ledger.jsonl"),
                         patch.object(cloud.time, "sleep", lambda _: None)]
         for p in self.patches:
@@ -103,6 +104,23 @@ class SizeTests(unittest.TestCase):
             self.assertGreaterEqual(w * h, cloud.OPENAI_MIN_PIXELS)
             self.assertLessEqual(max(w, h) / min(w, h), 3.05)
 
+    def test_google_aspect_options_and_resolution_menu(self):
+        for spec in catalog.CLOUD_MODELS:
+            if spec.cloud_provider != "google":
+                continue
+            for label in server._model_json(spec, {})["google_aspects"]:
+                w, h = map(int, label.split(":"))
+                self.assertEqual(cloud.gemini_aspect(spec.cloud_model, w, h), label)
+        choices = [{"width": 1024, "height": 1024, "google_size": tier} for tier in (None, "2K", "4K", "8K")]
+        request = server.ResolutionEstimatesRequest(request={"model": "cloud-gemini-nano-banana-3", "google_size": "8K"},
+                                                    choices=choices)
+        with patch.object(costs, "entries", side_effect=AssertionError):
+            self.assertEqual([x["cost_usd"] for x in server.resolution_estimates(request)], [0.0336, 0.0504, 0.113, 0.3402])
+        request = server.ResolutionEstimatesRequest(request={"model": "cloud-flux-2-pro"}, choices=choices[:1] * 2)
+        with patch.object(costs, "entries", return_value=[]) as entries:
+            self.assertTrue(all(x["cost_usd"] is None for x in server.resolution_estimates(request)))
+            entries.assert_called_once()
+
     def test_gemini_aspect_uses_only_what_the_model_offers(self):
         self.assertEqual(cloud.gemini_aspect("gemini-3-pro-image", 1920, 1080), "16:9")
         self.assertEqual(cloud.gemini_aspect("gemini-nano-banana-2.1", 2048, 512), "4:1")
@@ -111,6 +129,114 @@ class SizeTests(unittest.TestCase):
 
 
 class GoogleTests(CloudCase):
+    def test_banana3_transparent_edit_and_saved_cost(self):
+        cloud.set_key("google", "g-key")
+        source = self.root / "cutout.png"
+        exif = Image.Exif()
+        exif[0x010F] = "PrivateCamera"
+        Image.new("RGBA", (64, 64), (30, 60, 90, 75)).save(source, exif=exif)
+        data = base64.b64encode(source.read_bytes()).decode()
+        self.handler = lambda r: httpx.Response(200, json={"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": data}}]}}]})
+        result = self.run_model("cloud-gemini-nano-banana-3", width=2048, height=256, google_size="8K",
+                                google_background="TRANSPARENT", image_paths=[str(source)])
+        self.assertIsNone(result["error"])
+        self.assertEqual(self.requests[0].url.path, "/v1beta/models/gemini-nano-banana-3:generateContent")
+        self.assertEqual(self.body()["generationConfig"]["imageConfig"],
+                         {"aspectRatio": "8:1", "imageSize": "8K", "background": "TRANSPARENT"})
+        ref = self.body()["contents"][0]["parts"][1]["inlineData"]
+        self.assertEqual(ref["mimeType"], "image/png")
+        with Image.open(io.BytesIO(base64.b64decode(ref["data"]))) as sent:
+            self.assertFalse(sent.getexif())
+            self.assertEqual(sent.getpixel((0, 0))[3], 75)
+        path = Path(result["images"][0]["path"])
+        with Image.open(path) as saved:
+            self.assertEqual(saved.getpixel((0, 0))[3], 75)
+        meta = json.loads(path.with_suffix(".json").read_text())
+        self.assertEqual((meta["effective"]["requested_width"], meta["width"]), (2048, 64))
+        self.assertFalse(meta["effective"]["seed_used"])
+        self.assertEqual(costs.entries()[0]["cost_usd"], 0.3402)
+
+    def test_banana3_binary_mask_is_aligned_to_base_and_empty_masks_fail_locally(self):
+        cloud.set_key("google", "g-key")
+        base, mask = self.root / "base.png", self.root / "mask.png"
+        Image.new("RGB", (512, 512), "red").save(base)
+        layer = Image.new("L", (1024, 1024), 127)
+        layer.save(mask)
+        options = dict(image_paths=[str(base), self.reference()], mask_path=str(mask))
+        result = self.run_model("cloud-gemini-nano-banana-3", **options)
+        self.assertIn("mask is empty", result["error"])
+        self.assertEqual(self.requests, [])
+        layer.paste(128, (0, 0, 512, 512))
+        layer.save(mask)
+        data = base64.b64encode(png_bytes()).decode()
+        self.handler = lambda r: httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"data": data}}]}}]})
+        self.assertIsNone(self.run_model("cloud-gemini-nano-banana-3", **options)["error"])
+        parts = self.body()["contents"][0]["parts"]
+        self.assertEqual([p.get("imageMetadata", {}).get("referenceType") for p in parts], [None, "BASE_IMAGE", "MASK", None])
+        with Image.open(io.BytesIO(base64.b64decode(parts[2]["inlineData"]["data"]))) as sent:
+            self.assertEqual((sent.format, sent.size), ("PNG", (512, 512)))
+            self.assertEqual((sent.getpixel((0, 0)), sent.getpixel((511, 511))), (255, 0))
+
+    def test_banana3_auto_resolution_and_comparison_costs(self):
+        cloud.set_key("google", "g-key")
+        data = base64.b64encode(png_bytes()).decode()
+        self.handler = lambda r: httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"data": data}}]}}]})
+        model = "cloud-gemini-nano-banana-3"
+        for width, size, price in [(1400, "1K", 0.0336), (1401, "2K", 0.0504)]:
+            self.assertIsNone(self.run_model(model, width=width)["error"])
+            self.assertEqual(self.body(-1)["generationConfig"]["imageConfig"]["imageSize"], size)
+            self.assertEqual(server.estimate(server.EstimateRequest(model=model, width=width))["cost_usd"], price)
+        self.assertEqual(server.estimate(server.EstimateRequest(model=model, google_size="4K"))["cost_usd"], 0.113)
+        other = "cloud-gemini-nano-banana-2.1"
+        plan = server.compare_plan(server.ComparePlanRequest(models=[model, other], google_size="8K",
+                                                              dimensions={other: (2048, 1024)}))
+        self.assertAlmostEqual(plan["cost_usd"], 0.3402 + 0.0504)
+
+    def test_named_resolutions_match_requests_and_comparison_prices(self):
+        from fastapi import HTTPException
+        cloud.set_key("google", "g-key")
+        data = base64.b64encode(png_bytes()).decode()
+        self.handler = lambda r: httpx.Response(200, json={"candidates": [{"content": {"parts": [{"inlineData": {"data": data}}]}}]})
+        expected = 0
+        models = []
+        for spec in catalog.CLOUD_MODELS:
+            if spec.cloud_provider != "google":
+                continue
+            sizes = server._model_json(spec, {})["google_sizes"]
+            prices = costs.GOOGLE_PRICES[spec.cloud_model]["per_image"]
+            if spec.variant == "2 Lite":
+                self.assertFalse(sizes)
+            else:
+                self.assertEqual(set(sizes), set(prices))
+                models.append(spec.id)
+                expected += prices["2K"]
+                for size in sizes:
+                    width = 1920 if size == "1K" else 1024
+                    result = self.run_model(spec.id, width=width, google_size=size)
+                    self.assertIsNone(result["error"])
+                    self.assertEqual(self.body(-1)["generationConfig"]["imageConfig"]["imageSize"], size)
+                    meta = json.loads(Path(result["images"][0]["path"]).with_suffix(".json").read_text())
+                    self.assertEqual(meta["google_size"], size)
+                    estimate = server.estimate(server.EstimateRequest(model=spec.id, width=width, google_size=size))
+                    self.assertEqual(estimate["cost_usd"], prices[size])
+            if "8K" not in sizes:
+                with self.assertRaises(HTTPException):
+                    server.normalize_request(server.GenerateRequest(model=spec.id, prompt="p", google_size="8K"))
+        plan = server.compare_plan(server.ComparePlanRequest(models=models, google_size="2K"))
+        self.assertAlmostEqual(plan["cost_usd"], expected)
+
+    def test_incomplete_usage_does_not_lose_a_paid_image(self):
+        cloud.set_key("google", "g-key")
+        data = base64.b64encode(png_bytes()).decode()
+        self.handler = lambda r: httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"inlineData": {"data": data}}]}}],
+            "usageMetadata": {"candidatesTokenCount": 1120, "candidatesTokensDetails": [None]}})
+        result = self.run_model("cloud-gemini-nano-banana-3")
+        self.assertIsNone(result["error"])
+        self.assertEqual(len(result["images"]), 1)
+        self.assertEqual(costs.entries()[0]["cost_basis"], "list")
+
     def test_text_to_image_request_and_saved_result(self):
         cloud.set_key("google", "g-key")
         data = base64.b64encode(png_bytes((48, 32))).decode()
@@ -252,6 +378,40 @@ class BFLTests(CloudCase):
         self.run_model("cloud-flux-3-image", seed=5, image_paths=[self.reference()])
         self.assertEqual(set(self.body()), {"prompt", "width", "height", "images"})
 
+    def test_final_bfl_charge_overrides_the_initial_hold(self):
+        def settled(request):
+            if "get_result" in str(request.url):
+                return httpx.Response(200, json={"status": "Ready", "cost": 1.5,
+                                                  "result": {"sample": "https://delivery.us.bfl.ai/x.png"}})
+            return self.happy(request)
+        self.handler = settled
+        result = self.run_model("cloud-flux-3.1-image", flux_mode="fast")
+        self.assertIsNone(result["error"])
+        self.assertEqual(costs.entries()[0]["cost_usd"], 0.015)
+
+    def test_flux31_exact_size_default_quality_and_fast_mask_edit(self):
+        self.handler = self.happy
+        model = "cloud-flux-3.1-image"
+        result = self.run_model(model, width=3840, height=2161, seed=7)
+        self.assertIsNone(result["error"])
+        self.assertEqual(self.requests[0].url.path, "/v1/flux-3.1-image")
+        self.assertEqual(self.body(), {"prompt": "a fox", "width": 3840, "height": 2161,
+                                       "mode": "quality", "output_format": "png"})
+        self.assertEqual(server.estimate(server.EstimateRequest(model=model, width=3840, height=2161))["cost_usd"], 0.03)
+        self.assertIsNone(server.estimate(server.EstimateRequest(model=model, width=3840, height=2161, flux_mode="fast"))["cost_usd"])
+        self.requests.clear()
+        mask = self.root / "mask.png"
+        Image.new("L", (128, 128), 180).save(mask)
+        result = self.run_model(model, flux_mode="fast", image_paths=[self.reference()] * 9, mask_path=str(mask))
+        self.assertIsNone(result["error"])
+        payload = self.body()
+        self.assertEqual((payload["mode"], len(payload["images"])), ("fast", 9))
+        with Image.open(io.BytesIO(base64.b64decode(payload["mask"]))) as sent:
+            self.assertEqual((sent.size, sent.getpixel((0, 0))), ((64, 64), 180))
+        meta = json.loads(Path(result["images"][0]["path"]).with_suffix(".json").read_text())
+        self.assertEqual((meta["flux_mode"], meta["effective"]["seed_used"]), ("fast", False))
+        self.assertEqual(costs.entries()[-1]["flux_mode"], "fast")
+
     def test_flex_sends_steps_and_guidance(self):
         self.handler = self.happy
         self.run_model("cloud-flux-2-flex", steps=30, guidance=4.0)
@@ -277,6 +437,31 @@ class BFLTests(CloudCase):
 
 
 class GuardTests(CloudCase):
+    def test_overflowing_batch_seed_is_rejected_before_billing(self):
+        from fastapi import HTTPException
+        cloud.set_key("bfl", "bfl-key")
+        with self.assertRaises(HTTPException):
+            self.run_model("cloud-flux-2-pro", seed=2**63 - 1, count=2)
+        self.assertEqual(self.requests, [])
+
+    def test_new_model_limits_and_isolation(self):
+        from fastapi import HTTPException
+        banana, flux = "cloud-gemini-nano-banana-3", "cloud-flux-3.1-image"
+        self.assertEqual((catalog.get(banana).max_refs, catalog.get(flux).max_refs), (14, 10))
+        for model, options in [(banana, dict(google_size="16K")), (banana, dict(google_background="white")),
+                               (banana, dict(auto_mask="dog", image_paths=["ref"])), (flux, dict(flux_mode="slow")),
+                               (flux, dict(width=4096, height=256)), (flux, dict(width=256, height=256)),
+                               (flux, dict(image_paths=["ref"] * 10, mask_path="mask"))]:
+            with self.assertRaises(HTTPException, msg=options):
+                self.run_model(model, **options)
+        self.assertEqual(self.requests, [])
+        req, _, paths = server.normalize_request(server.GenerateRequest(
+            prompt="p", model="cloud-flux-2-pro", google_size="8K", google_background="OPAQUE", flux_mode="fast",
+            image_paths=[str(i) for i in range(10)]))
+        self.assertEqual((req.google_size, req.google_background, req.flux_mode), (None, None, None))
+        self.assertEqual(req.image_paths, paths)
+        self.assertEqual(len(paths), 8)
+
     def test_missing_key_and_offline_fail_before_any_request(self):
         from fastapi import HTTPException
         self.handler = lambda r: httpx.Response(500)
@@ -389,6 +574,8 @@ class CostTests(CloudCase):
         self.assertAlmostEqual(cost, 1000 * 1.5e-6 + 100 * 7.5e-6 + 1120 * 30e-6)
 
     def test_google_falls_back_to_the_list_price(self):
+        partial = {"candidatesTokenCount": 2000, "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 40}]}
+        self.assertEqual(costs.google_cost("gemini-nano-banana-3", partial, "2K"), (0.0504, "list"))
         self.assertEqual(costs.google_cost("gemini-3-pro-image", None, "2K"), (0.134, "list"))
         # Tokens without the image/text split can't be priced, so they aren't guessed at.
         self.assertEqual(costs.google_cost("gemini-3-pro-image", {"candidatesTokenCount": 1220}, "1K"), (0.134, "list"))

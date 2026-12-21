@@ -2,6 +2,36 @@
 
 Versioning: `x.y.0` for feature releases, `x.y.z` (z ≥ 1) for minor fixes.
 
+## 0.7.0
+
+- Size remembers each model’s resolution and offers aspect lock, width and height swap, and more shape presets.
+- The resolution menu previews local time and memory or estimated cloud cost per image when available.
+- Match a reference’s shape or original dimensions. The app shows when it adjusts the original to fit the model.
+- Nano Banana 2.1, 2 and Pro now offer explicit 1K and 2K resolutions alongside Auto.
+
+## 0.6.0
+
+- Nano Banana 3 supports up to 14 reference images, painted masks, transparent backgrounds and 1K through 8K output.
+- FLUX 3.1 Image adds Fast and Quality modes, exact pixel dimensions up to 4096 × 4096 and painted masks.
+- Reusing cloud settings restores the requested dimensions. Comparisons estimate each model at its own adjusted size.
+- Incomplete Google usage data falls back to the image list price. BFL costs use the final charge when available.
+- The engine rejects batches whose seeds would overflow the app's integer range before generation starts.
+
+## 0.5.2
+
+- Nemotron can preview image blocks before their row is complete and prepares the preview decoder during model startup.
+
+## 0.5.1
+
+- Nemotron can stream completed rows in the live preview. Low memory mode reduces temporary prompt and pixel decode buffers.
+- The Nemotron pixel decoder maps only the checkpoint weights it uses to reconstruct images.
+
+## 0.5.0
+
+- Nemotron Labs Image Q4_0 runs locally with live previews, concurrent generation, and batched pixel decoding.
+- Nemotron's optional **Low memory (SSD-backed)** mode trades generation speed for less resident memory.
+- Nemotron defaults to one image and reuses model files in the local Hugging Face cache.
+
 ## 0.4.0
 
 - A notification when generating finishes while you're in another app: one for a whole queue, saying how many images

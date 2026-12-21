@@ -14,14 +14,16 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from catalog import APP_SUPPORT
+from catalog import APP_SUPPORT, NANO_BANANA_3
 
 LEDGER = APP_SUPPORT / "cloud-costs.jsonl"
 CREDIT_USD = 0.01  # BFL: "1 credit = $0.01 USD"
-PRICES_CHECKED = "2026-11-05"
+PRICES_CHECKED = "2026-11-05 (Nano Banana 3 added 2026-12-13)"
 
 # USD per 1M tokens and per image, from aistudio.google.com/docs/pricing (standard, paid tier).
 GOOGLE_PRICES = {
+    NANO_BANANA_3: {"input": 1.50, "text_output": 7.50, "image_output": 30.0,
+                    "per_image": {"1K": 0.0336, "2K": 0.0504, "4K": 0.113, "8K": 0.3402}},
     "gemini-nano-banana-2.1": {"input": 1.50, "text_output": 7.50, "image_output": 30.0, "per_image": {"1K": 0.0336, "2K": 0.0504}},
     "gemini-3.1-flash-image": {"input": 0.50, "text_output": 3.00, "image_output": 60.0, "per_image": {"1K": 0.067, "2K": 0.101}},
     "gemini-3-pro-image": {"input": 2.00, "text_output": 12.00, "image_output": 120.0, "per_image": {"1K": 0.134, "2K": 0.134}},
@@ -37,20 +39,30 @@ def _per_million(tokens, rate) -> float:
     return (tokens or 0) * rate / 1_000_000
 
 
+def google_size(width: int, height: int) -> str:
+    return "2K" if max(width, height) > 1400 else "1K"
+
+
 def google_cost(model: str, usage: dict | None, image_size: str | None) -> tuple[float | None, str]:
     """Tokens from the response at the published rates; failing that, the list price of one image."""
     prices = GOOGLE_PRICES.get(model)
     if prices is None:
         return None, "unknown"
-    output = (usage or {}).get("candidatesTokenCount")
-    details = (usage or {}).get("candidatesTokensDetails")
-    if output is None or not details:  # without the split, image and text tokens can't be priced apart
-        price = prices["per_image"].get(image_size or "1K")
-        return (price, "list") if price is not None else (None, "unknown")
-    image = sum(item.get("tokenCount", 0) for item in details if item.get("modality") == "IMAGE")
-    text = max(0, output - image) + (usage.get("thoughtsTokenCount") or 0)
-    return (_per_million(usage.get("promptTokenCount"), prices["input"]) + _per_million(text, prices["text_output"])
-            + _per_million(image, prices["image_output"]), "computed")
+    # Incomplete billing metadata must never discard a finished image or price it as text.
+    if isinstance(usage, dict):
+        output = usage.get("candidatesTokenCount")
+        details = usage.get("candidatesTokensDetails")
+        prompt = usage.get("promptTokenCount", 0)
+        thoughts = usage.get("thoughtsTokenCount", 0)
+        if isinstance(details, list) and all(isinstance(n, int) and n >= 0 for n in (output, prompt, thoughts)):
+            counts = [d.get("tokenCount") for d in details if isinstance(d, dict) and d.get("modality") == "IMAGE"]
+            if counts and all(isinstance(n, int) and n > 0 for n in counts):
+                image = sum(counts)
+                text = max(0, output - image) + thoughts
+                return (_per_million(prompt, prices["input"]) + _per_million(text, prices["text_output"])
+                        + _per_million(image, prices["image_output"]), "computed")
+    price = prices["per_image"].get(image_size or "1K")
+    return (price, "list") if price is not None else (None, "unknown")
 
 
 def openai_cost(usage: dict | None) -> tuple[float | None, str]:
@@ -119,7 +131,7 @@ def estimate(provider: str, model: str, width: int, height: int, quality: str | 
     `options` are other ledger fields that change the price: a 16-frame GIF says nothing about a still."""
     if provider == "google":
         prices = GOOGLE_PRICES.get(model, {}).get("per_image", {})
-        price = prices.get("2K" if max(width, height) > 1400 else "1K", prices.get("1K"))
+        price = prices.get(options.get("google_size") or google_size(width, height), prices.get("1K"))
         if price is not None:
             return price, "list"
     megapixels = width * height / 1e6
