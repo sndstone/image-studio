@@ -2,6 +2,21 @@
 
 Versioning: `x.y.0` for feature releases, `x.y.z` (z ≥ 1) for minor fixes.
 
+## 0.8.0
+
+- Select several history images with the Select button, ⌘-click or ⇧-click, then copy, export, compare, favorite or delete them together.
+- Deleting several images asks first, moves them to the Trash and keeps any that a reference or a job still uses.
+- After deleting an image the next one is shown. ⌘V adds several copied image files as references at once.
+- A queued job that may not fit in memory now uses 4-bit, or is skipped and can be retried, instead of holding up the
+  queue with a question. Settings → General changes this.
+- Upscaling checks free memory before it starts, like generating does.
+- Nemotron shows a time estimate and the time left once it has run on this Mac.
+- Fixed: cancelling a Nemotron batch threw away the images that were already finished.
+- Fixed: a paid FLUX API image was lost when its download failed once. The download is now retried.
+- Fixed: a fixed seed changed by itself after a batch.
+- Fixed: `scripts/release.sh` could publish older code through a leftover tag.
+- Fixed: running the tests changed the app's learned model load times.
+
 ## 0.7.0
 
 - Size remembers each model’s resolution and offers aspect lock, width and height swap, and more shape presets.

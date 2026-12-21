@@ -119,14 +119,11 @@ struct HistoryPanel: View {
             }.onEnded { _ in dragStart = nil })
             .help(layout == "grid" ? "Drag to resize the history grid" : "")
 
+            if model.selection.isActive { SelectionBar() } else {
             HStack(spacing: 8) {
                 Text("History").font(.caption.bold()).foregroundStyle(.secondary)
                 Text("\(model.historyIndex.count)").font(.caption).foregroundStyle(.tertiary)
                     .accessibilityLabel("\(model.historyIndex.count) images")
-                if model.compareSelection.count >= 2 {
-                    Button("Compare \(model.compareSelection.count) Selected") { model.compareSelected() }
-                    Button("Deselect") { model.compareSelection = [] }
-                }
                 Spacer()
                 if model.historySearchVisible {
                     TextField("Search prompt or model", text: $model.historySearch)
@@ -154,6 +151,10 @@ struct HistoryPanel: View {
                     .help(model.favoritesOnly ? "Showing favorites only" : "Show favorites only")
                     .accessibilityLabel("Favorites only")
                     .accessibilityAddTraits(model.favoritesOnly ? .isSelected : [])
+                Button { model.startSelecting() } label: { Image(systemName: "checkmark.circle") }
+                    .disabled(model.history.isEmpty)
+                    .help("Select several images to copy, export, compare or delete (⇧⌘A)")
+                    .accessibilityLabel("Select images")
                 Button { NSWorkspace.shared.open(model.outputDir) } label: { Image(systemName: "folder") }
                     .help("Open output folder")
                     .accessibilityLabel("Open output folder")
@@ -166,7 +167,8 @@ struct HistoryPanel: View {
             .controlSize(.small)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .help("Click an image to view it, ⌘-click images to compare them, ← → to step through")
+            .help("Click an image to view it, ⌘-click or ⇧-click to select several, ← → to step through")
+            }
 
             ScrollViewReader { strip in
                 Group {
@@ -203,10 +205,29 @@ struct HistoryPanel: View {
                 }
             }
         }
+        .confirmationDialog(trashTitle, isPresented: $model.confirmTrashSelection) {
+            Button("Move to Trash", role: .destructive) { model.trashSelected() }
+        } message: { Text(trashMessage) }
+        .sheet(isPresented: $model.showExportSelection) { ExportView(items: model.selectedItems) }
         .onChange(of: model.historySearchFocusRequest) { _, _ in
+            model.selection.end()  // its bar covers the search field
             model.historySearchVisible = true
             searchFocused = true
         }
+    }
+
+    private var trashTitle: String {
+        let count = model.splitByUse(model.selectedItems).free.count
+        return count == 1 ? "Move 1 image to the Trash?" : "Move \(count) images to the Trash?"
+    }
+
+    private var trashMessage: String {
+        let (free, inUse) = model.splitByUse(model.selectedItems)
+        let favorites = free.filter { model.favorites.contains($0.url.path) }.count
+        var text = "You can restore them from the Trash."
+        if favorites > 0 { text = "\(favorites) of them \(favorites == 1 ? "is a favorite" : "are favorites"). " + text }
+        if !inUse.isEmpty { text += " \(inUse.count) more \(inUse.count == 1 ? "is" : "are") used by reference images or a job and will be kept." }
+        return text
     }
 
     private func setResizeCursor(_ on: Bool) {
@@ -250,18 +271,76 @@ struct HistoryPanel: View {
     }
 }
 
-/// One finished image in the history: selectable, ⌘-click to pick it for comparison.
+/// Replaces the History header while images are being picked.
+struct SelectionBar: View {
+    @EnvironmentObject var model: AppModel
+    @State private var copied = false
+
+    var body: some View {
+        let count = model.selection.count
+        let shown = model.shownHistory.count
+        HStack(spacing: 10) {
+            Text(count == 0 ? "Click images to select them" : "\(count) of \(shown) selected")
+                .font(.caption.bold()).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            Button("Select All") { model.selectAllShown() }.disabled(count == shown)
+                .help("Select every image shown (⌘A)")
+            Spacer(minLength: 0)
+            Group {
+                Button("Compare") { model.compareSelected() }.disabled(count < 2)
+                    .help("Show the selected images side by side")
+                Button(copied ? "Copied" : "Copy") {
+                    model.copyImages(model.selectedItems)
+                    copied = true
+                    Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                }
+                .help("Copy the image files, to paste in Finder or another app (⌘C)")
+                Button("Export…") { model.showExportSelection = true }
+                    .help("Save copies to a folder, in any format")
+                Button("Delete…", role: .destructive) { model.requestTrashSelected() }
+                    .help("Move the selected images to the Trash (⌘⌫)")
+            }
+            .disabled(count == 0)
+            Button("Done") { model.selection.end() }.fontWeight(.semibold).help("Stop selecting (Esc)")
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}
+
+/// The context menu of a picked image: it acts on all of them.
+struct SelectionMenu: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let count = model.selection.count
+        Button("Copy \(count) Images") { model.copyImages(model.selectedItems) }
+        Button("Export \(count) Images…") { model.showExportSelection = true }
+        Button("Compare \(count) Images") { model.compareSelected() }
+        Button("Use as References") { model.addReferences(model.selectedItems.map(\.url).filter(\.canBeReference)) }
+        Button(model.selection.urls.allSatisfy { model.favorites.contains($0.path) } ? "Remove Favorites" : "Add to Favorites") {
+            model.toggleFavorites(model.selectedItems)
+        }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(model.selectedItems.map(\.url)) }
+        Divider()
+        Button("Move \(count) Images to Trash…", role: .destructive) { model.requestTrashSelected() }
+    }
+}
+
+/// One finished image in the history: click to view it, ⌘-click or ⇧-click to pick several.
 struct HistoryTile: View {
     @EnvironmentObject var model: AppModel
     var item: HistoryItem
 
     var body: some View {
         let favorite = model.favorites.contains(item.url.path)
-        let comparing = model.compareSelection.contains(item.url)
+        let picked = model.selection.contains(item.url)
         let selected = model.selected == item
         Thumbnail(url: item.url, revision: item)
             .overlay(RoundedRectangle(cornerRadius: 6)
-                .stroke(comparing ? Color.orange : selected ? Color.accentColor : .clear, lineWidth: 3))
+                .stroke(picked ? Color.orange : selected ? Color.accentColor : .clear, lineWidth: 3))
             .overlay(alignment: .bottomLeading) {
                 if let badge = item.url.formatBadge {
                     Text(badge).font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
@@ -271,24 +350,38 @@ struct HistoryTile: View {
             }
             .overlay(alignment: .topTrailing) {
                 if favorite { Image(systemName: "star.fill").foregroundStyle(.yellow).padding(4) }
-                if comparing { Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .orange).padding(4) }
+            }
+            .overlay(alignment: .topLeading) {
+                if picked {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .orange).padding(4)
+                } else if model.selection.isActive {
+                    Image(systemName: "circle").foregroundStyle(.white).shadow(radius: 1.5).padding(4)
+                }
             }
             .onTapGesture {
                 NSApp.keyWindow?.makeFirstResponder(nil)
-                if NSEvent.modifierFlags.contains(.command) {
-                    model.toggleCompareSelection(item)
+                let modifiers = NSEvent.modifierFlags
+                if modifiers.contains(.shift) {
+                    model.extendSelection(to: item)
+                } else if modifiers.contains(.command) {
+                    model.selection.toggle(item.url)
+                    if model.selection.count == 0 { model.selection.end() }
+                } else if model.selection.isActive {
+                    model.selection.toggle(item.url)
                 } else {
                     select()
                 }
             }
             .onDrag { NSItemProvider(contentsOf: item.url) ?? NSItemProvider() }
-            .contextMenu { ItemMenu(item: item) }
+            .contextMenu {
+                if picked && model.selection.count > 1 { SelectionMenu() } else { ItemMenu(item: item) }
+            }
             .help("\(item.url.lastPathComponent) · seed \(item.seed)")
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityText(favorite: favorite))
-            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-            .accessibilityAction(named: "Select") { select() }
-            .accessibilityAction(named: comparing ? "Remove from comparison" : "Add to comparison") { model.toggleCompareSelection(item) }
+            .accessibilityAddTraits((model.selection.isActive ? picked : selected) ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction(named: "View") { select() }
+            .accessibilityAction(named: picked ? "Deselect" : "Select") { model.selection.toggle(item.url) }
     }
 
     private func select() {
@@ -328,7 +421,7 @@ struct ResultActions: View {
             Button { showExport = true } label: {
                 Label("Export…", systemImage: "square.and.arrow.up")
             }
-            .sheet(isPresented: $showExport) { ExportView(item: item) }
+            .sheet(isPresented: $showExport) { ExportView(items: [item]) }
             Spacer(minLength: 0)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
@@ -374,12 +467,7 @@ struct ItemMenu: View {
         Button(model.favorites.contains(item.url.path) ? "Remove Favorite" : "Favorite") { model.toggleFavorite(item) }
         Button("Use as Reference") { model.addReferences([item.url]) }.disabled(!item.url.canBeReference)
         Button("Reuse Settings") { model.reuseSettings(of: item) }
-        Button("Copy Image") {
-            if let image = NSImage(contentsOf: item.url) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([image])
-            }
-        }
+        Button("Copy Image") { model.copyImages([item]) }
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
         Divider()
         Button("Move to Trash", role: .destructive) { model.delete(item) }

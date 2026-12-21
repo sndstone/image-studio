@@ -57,6 +57,27 @@ struct ImageExportsTests {
                 }
             }
         }
+        // Several images into one folder: same names from different days, and files already there, all survive.
+        let folder = directory.appendingPathComponent("out")
+        var inputs: [URL] = []
+        for (day, text) in [("a", "one"), ("b", "two")] {
+            let source = directory.appendingPathComponent(day)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            inputs.append(source.appendingPathComponent("120000_42.png"))
+            try Data(text.utf8).write(to: inputs.last!)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: folder.appendingPathComponent("120000_42.png"))
+        let failures = ImageExports.writeAll(inputs: inputs + [directory.appendingPathComponent("gone.png")], folder: folder,
+                                             format: ImageExports.original, removeMetadata: false)
+        precondition(failures.count == 1 && failures[0].hasPrefix("gone.png"), "\(failures)")
+        let contents = try ["120000_42.png", "120000_42_2.png", "120000_42_3.png"].map {
+            try String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8)
+        }
+        precondition(contents == ["mine", "one", "two"], "\(contents)")
+        let converted = ImageExports.writeAll(inputs: [directory.appendingPathComponent("source-1.tiff")], folder: folder,
+                                              format: UTType.jpeg.identifier, removeMetadata: true)
+        precondition(converted.isEmpty && FileManager.default.fileExists(atPath: folder.appendingPathComponent("source-1.jpeg").path))
         print("Image export regression checks passed (all eight EXIF orientations, stripped and retained metadata).")
     }
 }

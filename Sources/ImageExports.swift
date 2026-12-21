@@ -5,6 +5,25 @@ import UniformTypeIdentifiers
 enum ImageExports {
     static let original = "original"
 
+    /// Copies into a folder without replacing anything: images from different days can share a name.
+    /// Returns what went wrong, one line per image.
+    static func writeAll(inputs: [URL], folder: URL, format: String, removeMetadata: Bool) -> [String] {
+        inputs.compactMap { input in
+            autoreleasepool {
+                let name = input.deletingPathExtension().lastPathComponent
+                let suffix = format == original ? input.pathExtension : UTType(format)?.preferredFilenameExtension ?? "png"
+                var output = folder.appendingPathComponent(name).appendingPathExtension(suffix)
+                var number = 2
+                while FileManager.default.fileExists(atPath: output.path) {
+                    output = folder.appendingPathComponent("\(name)_\(number)").appendingPathExtension(suffix)
+                    number += 1
+                }
+                return write(input: input, output: output, format: format, removeMetadata: removeMetadata)
+                    .map { "\(input.lastPathComponent): \($0)" }
+            }
+        }
+    }
+
     static func write(input: URL, output: URL, format: String, removeMetadata: Bool) -> String? {
         if format == original {
             do {

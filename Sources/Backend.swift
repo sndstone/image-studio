@@ -89,7 +89,7 @@ struct Estimate: Decodable, Equatable {
     var seconds: Double?  // nil until this model has run once
     var load_seconds: Double?  // time to load the model first; nil = unknown, 0 = already loaded
     var basis: String  // measured | similar (other kind of run, same model) | none
-    var steps_run: Int
+    var steps_run: Int  // 0: this model doesn't work in steps
     var passes: Int
     var cost_usd: Double? = nil  // cloud models: one image
     var cost_basis: String? = nil  // list | history | none
@@ -411,6 +411,10 @@ final class Backend {
 
     func preflight(_ request: GenerateRequest) async throws -> Preflight {
         try JSONDecoder().decode(Preflight.self, from: try await post("/preflight", body: request))
+    }
+
+    func preflightUpscale(path: String) async throws -> Preflight {
+        try JSONDecoder().decode(Preflight.self, from: try await post("/preflight/upscale", body: ["path": path]))
     }
 
     func setSettings(_ settings: EngineSettings) async throws { _ = try await post("/settings", body: settings) }

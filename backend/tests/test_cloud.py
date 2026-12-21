@@ -17,6 +17,7 @@ import catalog
 import cloud
 import costs
 import server
+import timings
 
 
 def png_bytes(size=(32, 32), color="red"):
@@ -35,6 +36,7 @@ class CloudCase(unittest.TestCase):
         self.patches = [patch.object(cloud, "_transport", transport), patch.object(server, "OUTPUT_ROOT", self.root),
                         patch.object(server, "REF_CACHE", self.root / "references"),
                         patch.object(costs, "LEDGER", self.root / "ledger.jsonl"),
+                        patch.object(timings, "FILE", self.root / "timings.json"),
                         patch.object(cloud.time, "sleep", lambda _: None)]
         for p in self.patches:
             p.start()
@@ -372,6 +374,29 @@ class BFLTests(CloudCase):
         self.assertEqual(meta["effective"]["cost_credits"], 3)
         self.assertAlmostEqual(meta["cost_usd"], 0.03)
         self.assertEqual(costs.entries()[0]["cost_basis"], "reported")
+
+    def test_a_paid_image_survives_download_hiccups_without_a_second_charge(self):
+        failures = [httpx.ConnectError("blip"), httpx.Response(503), httpx.Response(404)]
+        def flaky(request):
+            if "delivery" in str(request.url) and failures:
+                failure = failures.pop(0)
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+            return self.happy(request)
+        self.handler = flaky
+        result = self.run_model("cloud-flux-2-pro")
+        self.assertIsNone(result["error"])
+        self.assertEqual(len(result["images"]), 1)
+        self.assertEqual(sum(r.method == "POST" for r in self.requests), 1)
+
+    def test_a_refused_or_dead_download_still_ends(self):
+        for status, expected in ((403, 1), (503, cloud.DOWNLOAD_ATTEMPTS)):
+            with self.subTest(status=status):
+                self.requests.clear()
+                self.handler = lambda r: httpx.Response(status) if "delivery" in str(r.url) else self.happy(r)
+                self.assertIn(str(status), self.run_model("cloud-flux-2-pro")["error"])
+                self.assertEqual(sum("delivery" in str(r.url) for r in self.requests), expected)
 
     def test_flux3_image_only_sends_fields_the_endpoint_allows(self):
         self.handler = self.happy

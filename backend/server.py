@@ -1369,6 +1369,13 @@ def resolution_estimates(batch: ResolutionEstimatesRequest):
 
 def _estimate(req: EstimateRequest, *, ledger=None, timing_data=None):
     req, spec, paths = normalize_request(req, require_prompt=False)  # asked before a prompt is typed
+    if spec.family == "nemotron":
+        megapixels = req.width * req.height / 1e6
+        # Every job starts its own generator, so loading always applies. There are no steps to report.
+        return {**timings.estimate_batch(spec.id, _quant(spec, req.quantize), bool(req.nemotron_low_memory), req.count,
+                                         nemotron.slots_for(req.count), megapixels, data=timing_data),
+                "steps_run": 0, "passes": 1,
+                **({} if timing_data is None else {"peak_gb": _memory_gb(spec, megapixels).get(str(req.quantize))})}
     if spec.cloud_provider:
         cost, basis = costs.estimate(spec.cloud_provider, spec.cloud_model, *_cost_size(req), req.quality,
                                      ledger=ledger, **_cost_options(req))
@@ -1388,13 +1395,26 @@ def _estimate(req: EstimateRequest, *, ledger=None, timing_data=None):
 
 
 def _preflight(req, spec, paths):
+    kind = timings.kind_of(paths, req.image_mode)
+    figures = _memory_gb(spec, req.width * req.height / 1e6, kind, low_memory=state.low_memory == "always")
+    return _check_memory(figures, _quant(spec, req.quantize))
+
+
+def _check_memory(figures, quant):
     snapshot = memory_snapshot()
     if state.pressure is not None:
         snapshot["pressure"] = "ok" if state.pressure == "normal" else state.pressure
     snapshot["reusable_bytes"] = state.mlx_active + state.mlx_cache
-    kind = timings.kind_of(paths, req.image_mode)
-    figures = _memory_gb(spec, req.width * req.height / 1e6, kind, low_memory=state.low_memory == "always")
-    return preflight_memory(figures, _quant(spec, req.quantize), snapshot)
+    return preflight_memory(figures, quant, snapshot)
+
+
+def _upscaler():
+    return next((m for m in catalog.CATALOG if m.family == "seedvr2"), None)
+
+
+def _preflight_upscale(spec, quantize):
+    # The catalog's figure is for the largest output, about 4 MP.
+    return _check_memory(spec.memory_gb, _quant(spec, quantize))
 
 
 def _memory_gb(spec: catalog.ModelSpec, megapixels: float = 1.0, kind: str | None = None,
@@ -1414,6 +1434,14 @@ def preflight(req: GenerateRequest):
     if spec.cloud_provider:  # runs elsewhere: this Mac's memory doesn't matter
         return {"level": "ok", "message": "Memory looks sufficient.", "suggest_quant": None}
     return _preflight(req, spec, paths)
+
+
+@app.post("/preflight/upscale")
+def preflight_upscale(req: UpscaleRequest):
+    spec = _upscaler()
+    if spec is None:
+        raise HTTPException(400, "The upscaler isn't available.")
+    return _preflight_upscale(spec, req.quantize)
 
 
 @app.get("/preview")
@@ -1670,9 +1698,11 @@ def _generate_nemotron(req, spec):
         preview_sizes = ()
         section_preview = None
         sampling_message = ""
+        wave_size = nemotron.slots_for(req.count)
 
         def ready(slots):
             nonlocal sampling_message
+            timings.record_load(spec.id, 4, time.monotonic() - launched)
             state.phase = "sampling"
             sampling_message = "Generating image tokens…" if slots == 1 else f"Generating up to {slots} images at a time…"
             state.message = sampling_message
@@ -1761,20 +1791,22 @@ def _generate_nemotron(req, spec):
                 preview_due, preview_wave = now + (1.2 if streaming else 8), wave
                 preview_task = worker.submit(render_preview, grids, section_preview)
 
+            launched = time.monotonic()
             samples = nemotron.sample_batch(
                 executable, generator / catalog.NEMOTRON_GGUF, tokenizer, req.prompt, req.width, req.height,
                 seeds, _check_cancel, ready, progress, on_preview=preview_tokens,
-                low_memory=low_memory,
+                low_memory=low_memory, cancelled=StopImageGenerationException,
             )
-        _check_cancel()
+        # From here on Cancel is ignored: these images are generated, and only seconds from being saved.
         state.preview = None
         state.image_index = 1
         state.step, state.total_steps = 0, 1
-        state.phase, state.message = "decoding", "Decoding Nemotron images…"
+        state.phase = "decoding"
+        state.message = ("Finishing the images made before you cancelled…" if state.cancel.is_set()
+                         else "Decoding Nemotron images…")
         out_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d")
         ready_images = []
         for seed, sample in zip(seeds, samples):
-            _check_cancel()
             if isinstance(sample, Exception):
                 errors.append(f"Seed {seed}: {_friendly_error(sample)}")
                 continue
@@ -1797,10 +1829,14 @@ def _generate_nemotron(req, spec):
                 nemotron.release_pixel_cache()
         decode_seconds = time.monotonic() - decode_started
         log.info("Nemotron final pixel decode for %d images took %.2f seconds", len(images), decode_seconds)
+        for start in range(0, len(samples), wave_size):
+            wave = samples[start:start + wave_size]
+            if images and not any(isinstance(sample, Exception) for sample in wave):
+                timings.record_batch(spec.id, 4, low_memory, len(wave), req.width * req.height / 1e6,
+                                     max(elapsed for _, elapsed in wave), decode_seconds / len(images))
         state.phase, state.message = "saving", "Saving Nemotron images…"
         for (seed, token_count, elapsed, _), image in zip(ready_images, images):
             with image:
-                _check_cancel()
                 path = unique_path(out_dir / f"{datetime.now().strftime('%H%M%S')}_{seed}_nemotron.png")
                 pnginfo = None
                 if state.embed_metadata:
@@ -2080,7 +2116,7 @@ def upscale(req: UpscaleRequest):
         raise HTTPException(400, "scale must be between 1.5 and 4")
     if not math.isfinite(req.softness) or not 0 <= req.softness <= 1:
         raise HTTPException(400, "softness must be between 0 and 1")
-    spec = next((m for m in catalog.CATALOG if m.family == "seedvr2"), None)
+    spec = _upscaler()
     source = Path(req.path)
     if spec is None or not source.is_file():
         raise HTTPException(400, f"Image not found: {req.path}")
@@ -2103,7 +2139,10 @@ def upscale(req: UpscaleRequest):
     try:
         state.cancel.clear()
         state.images_done, state.preview = [], None
-        state.memory_warning = None
+        warning = _preflight_upscale(spec, req.quantize)
+        state.memory_warning = warning["message"] if warning["level"] != "ok" else None
+        if state.memory_warning:
+            log.warning(state.memory_warning)
         state.image_index, state.image_count = 1, 1
         return on_mlx(_upscale, spec, req, source)
     finally:

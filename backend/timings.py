@@ -109,6 +109,52 @@ def estimate(model_id: str, quant: int | None, kind: str, steps: int, passes: in
     return {"seconds": round(per_image * count, 1), "load_seconds": load, "basis": basis}
 
 
+# --- Nemotron generates several images together, so its time depends on how many share a wave, not on steps.
+# Times are per megapixel (the token count grows with the area).
+
+
+def _batch_prefix(model_id: str, quant: int | None, low_memory: bool) -> str:
+    return f"{model_id}|{quant or 0}|{'low' if low_memory else 'normal'}|"
+
+
+def record_batch(model_id: str, quant: int | None, low_memory: bool, images: int, megapixels: float,
+                 seconds: float, decode_seconds: float | None = None) -> None:
+    """One wave of images generated together; decode_seconds is per image."""
+    if images <= 0 or megapixels <= 0 or seconds <= 0:
+        return
+    with _lock:
+        data = _read()
+        batches = data.setdefault("batch", {})
+        prefix = _batch_prefix(model_id, quant, low_memory)
+        key = f"{prefix}{images}"
+        batches[key] = _blend(batches.get(key), seconds / megapixels)
+        if decode_seconds is not None:
+            batches[prefix + "decode"] = _blend(batches.get(prefix + "decode"), decode_seconds / megapixels)
+        _write(data)
+
+
+def estimate_batch(model_id: str, quant: int | None, low_memory: bool, count: int, slots: int, megapixels: float,
+                   data: dict | None = None) -> dict:
+    data = _read() if data is None else data
+    load = data.get("load", {}).get(f"{model_id}|{quant or 0}")
+    batches = data.get("batch", {})
+    prefix = _batch_prefix(model_id, quant, low_memory)
+    measured = {int(key[len(prefix):]): value for key, value in batches.items()
+                if key.startswith(prefix) and key[len(prefix):].isdigit()}
+    if not measured:
+        return {"seconds": None, "load_seconds": load, "basis": "none"}
+    basis, total = "measured", count * batches.get(prefix + "decode", 0.0)
+    for wave in [slots] * (count // slots) + ([count % slots] if count % slots else []):
+        if wave in measured:
+            total += measured[wave]
+            continue
+        # Sharing a wave helps, but isn't free: until this size has run, assume halfway between the two.
+        basis = "similar"
+        nearest = min(measured, key=lambda size: (abs(size - wave), size))
+        total += measured[nearest] * (wave / nearest) ** 0.5
+    return {"seconds": round(total * megapixels, 1), "load_seconds": load, "basis": basis}
+
+
 # --- Memory: the job's real MLX peak (load + encode + denoise + decode), per model, precision, input kind and
 # memory mode. Text-only, edit and start-from-image jobs peak differently, and low-memory mode (text encoder freed
 # before denoising) much lower, so one figure per model would be too low after a light job and too high after

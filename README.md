@@ -62,7 +62,8 @@ generation the app releases the model, decodes finished grids together on Metal 
 and publishes the resulting PNGs. A 24 GB Mac may use several GB of swap during generation.
 Enable **Low memory (SSD-backed)** under Generation to keep more expert weights backed by the
 GGUF on disk and limit temporary buffers during prompt processing and final pixel decoding.
-This may take longer.
+This may take longer. The time estimate appears after the first run. Cancelling keeps the images
+from the groups that are already finished.
 
 Backend modules: `catalog.py` (model list + mflux pipeline adapters), `downloads.py` /
 `download_worker.py` (cancellable downloads, progress, deletion), `gguf_convert.py` (Z-Image GGUF),
@@ -74,7 +75,12 @@ Backend modules: `catalog.py` (model list + mflux pipeline adapters), `downloads
 - **Live preview** while generating: the model's current guess of the final image, decoded at half
   resolution every ~2 s (~0.2 s each). Toggle in Settings (⌘,).
 - **Queue**: "Add to Queue" (⌘↩) while a job runs. **Compare Models…** runs one prompt on several models
-  with the same seed; ⌘-click history images to compare existing results.
+  with the same seed.
+- **Select several images** in History with the Select button (⇧⌘A), ⌘-click, or ⇧-click for a range. Then copy (⌘C),
+  export, compare, favorite or delete (⌘⌫) them together. ⌘A selects everything shown and Esc ends the selection.
+  Deleted images go to the Trash; images used by a reference or a job are kept.
+- **Low memory in a queue**: a queued job that may not fit runs in 4-bit if that helps, or is skipped so you can retry it.
+  **Settings → General → If a queued job may not fit** can run it anyway or ask instead. A job you start yourself always asks.
 - **Edit This Image** / **Upscale 2×** on any result.
 - **Zoom** the result: pinch, ⌘-scroll, double-click (fit ↔ 100%), ⌘= / ⌘- / ⌘0 (actual size) / ⌘9 (fit), or
   the controls at the bottom right; drag to pan.
@@ -108,7 +114,7 @@ bf16 converted copy. Outdated optimized copies are also listed for cleanup.
   of starting `sysctl`/`vm_stat` (5 ms → 4 µs). Krea's prompt cache is cleared after each job, FLUX.2 "start from image"
   reuses the image encoding across a batch, plain JPEG/PNG/WebP references are no longer decoded just to check them, and
   GGUF conversion holds 256 MB shards instead of 4 GB.
-- **More**: memory check before each job, low-memory mode, Optimize (pre-quantized copy) per model, masked editing
+- **More**: memory check before each job and upscale, low-memory mode, Optimize (pre-quantized copy) per model, masked editing
   for Qwen (brush or "Only change…"), several LoRAs, variations and sweeps, persistent queue with pause/retry,
   before/after wipe, history search and favorites, settings inspector, export (PNG/JPEG/HEIC/WebP), offline mode.
 

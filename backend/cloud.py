@@ -35,6 +35,7 @@ GEMINI_WIDE_MODELS = {NANO_BANANA_3, "gemini-nano-banana-2.1", "gemini-3.1-flash
 OPENAI_MIN_PIXELS = 655_360
 BFL_WAITING = {"Pending", "Reasoning", "Generating", "Queued", "Processing"}
 POLL_TIMEOUT = 600.0
+DOWNLOAD_ATTEMPTS = 5
 TIMEOUT = httpx.Timeout(300.0, connect=20.0, write=120.0)
 VERIFY_TIMEOUT = httpx.Timeout(20.0)
 
@@ -426,6 +427,31 @@ def _bfl_payload(job: Job) -> dict:
     return payload
 
 
+def _bfl_download(url: str, key: str, should_stop) -> httpx.Response:
+    """The finished image. It's already paid for and fetching it again is free, so a hiccup here is retried:
+    failing the job would bill a second image."""
+
+    def download():
+        # A signed URL: the key is not sent.
+        with _client(TIMEOUT, follow_redirects=True) as delivery:
+            return delivery.get(url)
+
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        last = attempt == DOWNLOAD_ATTEMPTS - 1
+        try:
+            image = _interruptible(download, should_stop)
+        except httpx.HTTPError as error:
+            if last:
+                raise _transport_error("bfl", error, key)
+        else:
+            # 404: the file can lag behind the "Ready" status.
+            if last or not (image.status_code >= 500 or image.status_code in (404, 408, 429)):
+                _raise_for_error("bfl", image, key)
+                return image
+        _interruptible(lambda: time.sleep(2 ** attempt), should_stop)
+    raise AssertionError("unreachable")
+
+
 def _bfl(job: Job, should_stop) -> tuple[bytes, dict]:
     key = _key("bfl")
     headers = {"x-key": key}
@@ -471,16 +497,7 @@ def _bfl(job: Job, should_stop) -> tuple[bytes, dict]:
     if urlparse(sample).scheme != "https":
         raise CloudError("Black Forest Labs returned an unexpected image address.")
 
-    def download():
-        # A signed URL: the key is not sent.
-        with _client(TIMEOUT, follow_redirects=True) as delivery:
-            return delivery.get(sample)
-
-    try:
-        image = _interruptible(download, should_stop)
-    except httpx.HTTPError as error:
-        raise _transport_error("bfl", error, key)
-    _raise_for_error("bfl", image, key)
+    image = _bfl_download(sample, key, should_stop)
     # A settled cost on the finished task takes precedence over the submit-time credit hold.
     credits = result.get("cost")
     if credits is None:

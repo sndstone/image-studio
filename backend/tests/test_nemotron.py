@@ -139,6 +139,38 @@ class NemotronTests(unittest.TestCase):
         ready.assert_called_once_with(2)
         self.assertEqual(progress.call_args.args, (18, 18))
 
+    def test_cancel_returns_the_waves_that_finished(self):
+        class Stop(Exception):
+            pass
+
+        tokenizer = Mock()
+        tokenizer.apply_chat_template.return_value = [1]
+        tokenizer.encode.return_value = [2]
+
+        @contextmanager
+        def generator(*args, **kwargs):
+            yield "local", {}
+
+        def sample(url, headers, prompt, grammar, budget, seed, streams):
+            return [([seed + i], 1.0) for i in range(len(streams))]
+
+        def run(cancel_at):
+            progress = Mock()
+
+            def check():  # cancelled once this many of the four images are done
+                done, total = progress.call_args.args if progress.call_args else (0, 1)
+                if done * 4 >= cancel_at * total:
+                    raise Stop
+
+            return nemotron.sample_batch("server", "weights", tokenizer, "snow", 32, 16, [41, 42, 43, 44],
+                                         check, Mock(), progress, cancelled=Stop)
+
+        with patch.object(nemotron, "PARALLEL_IMAGES", 2), patch.object(nemotron, "_generator", generator), \
+             patch.object(nemotron, "_sample_wave", sample):
+            self.assertEqual([tokens for tokens, _ in run(cancel_at=2)], [[41], [42]])
+            with self.assertRaises(Stop):
+                run(cancel_at=0)
+
     def test_preview_ignores_trailing_partial_row(self):
         tokens = [nemotron.IMAGE_START, 3, nemotron.ROW, nemotron.FIRST_CODE,
                   nemotron.LAST_CODE, nemotron.ROW, nemotron.FIRST_CODE]

@@ -30,7 +30,7 @@ struct ResultInspector: View {
 }
 
 struct ExportView: View {
-    var item: HistoryItem
+    @State var items: [HistoryItem]  // as picked when the sheet opened
     @Environment(\.dismiss) var dismiss
     @State private var format = UTType.png.identifier
     @State private var removeMetadata = true
@@ -38,43 +38,64 @@ struct ExportView: View {
     @State private var error: String?
     private var formats: [(String, String)] {
         var values = [("PNG", UTType.png.identifier), ("JPEG", UTType.jpeg.identifier), ("HEIC", UTType.heic.identifier)]
-        if let badge = item.url.formatBadge { values.insert(("\(badge) (original file)", ImageExports.original), at: 0) }
+        if items.count > 1 { values.insert(("Original files", ImageExports.original), at: 0) }
+        else if let badge = items.first?.url.formatBadge { values.insert(("\(badge) (original file)", ImageExports.original), at: 0) }
         let supported = CGImageDestinationCopyTypeIdentifiers() as! [String]
         if supported.contains(UTType.webP.identifier) { values.append(("WebP", UTType.webP.identifier)) }
         return values
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Export Image").font(.headline)
+            Text(items.count > 1 ? "Export \(items.count) Images" : "Export Image").font(.headline)
             Picker("Format", selection: $format) { ForEach(formats, id: \.1) { Text($0.0).tag($0.1) } }
             if format != ImageExports.original { Toggle("Remove metadata", isOn: $removeMetadata) }
-            if item.url.isGIF && format != ImageExports.original {
-                Text("Only the first frame is exported in this format.").font(.caption).foregroundStyle(.secondary)
+            if items.contains(where: \.url.isGIF) && format != ImageExports.original {
+                Text(items.count > 1 ? "Only the first frame of a GIF is exported in this format." : "Only the first frame is exported in this format.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error { Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
+                if isExporting { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Export…") { export() }.disabled(isExporting).keyboardShortcut(.defaultAction)
+                Button("Export…") { items.count > 1 ? exportAll() : exportOne() }.disabled(isExporting || items.isEmpty).keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width: 350)
-        .onAppear { if item.url.formatBadge != nil { format = ImageExports.original } }
+        .onAppear { if items.count > 1 || items.first?.url.formatBadge != nil { format = ImageExports.original } }
     }
-    private func export() {
+    private func exportOne() {
+        guard let item = items.first else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format == ImageExports.original ? (UTType(filenameExtension: item.url.pathExtension) ?? .data) : (UTType(format) ?? .png)]
         panel.nameFieldStringValue = item.url.deletingPathExtension().lastPathComponent
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard url.standardizedFileURL != item.url.standardizedFileURL else { error = "Choose a new filename to preserve the original."; return }
-        isExporting = true
         let input = item.url
-        let outputFormat = format
-        let stripMetadata = removeMetadata
+        run { [format, removeMetadata] in
+            ImageExports.write(input: input, output: url, format: format, removeMetadata: removeMetadata)
+        }
+    }
+    private func exportAll() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = "Choose a folder for the \(items.count) images. Files already there are kept."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let inputs = items.map(\.url)
+        run { [format, removeMetadata] in
+            let failures = ImageExports.writeAll(inputs: inputs, folder: folder, format: format, removeMetadata: removeMetadata)
+            guard let first = failures.first else { return nil }
+            return "\(failures.count) of \(inputs.count) images could not be exported. \(first)"
+        }
+    }
+    private func run(_ work: @escaping () -> String?) {
+        isExporting = true
+        error = nil
         Task {
             defer { isExporting = false }
-            let failure = await Task.detached(priority: .userInitiated) {
-                ImageExports.write(input: input, output: url, format: outputFormat, removeMetadata: stripMetadata)
-            }.value
+            let failure = await Task.detached(priority: .userInitiated) { work() }.value
             if let failure { error = failure } else { dismiss() }
         }
     }

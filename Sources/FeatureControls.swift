@@ -200,11 +200,23 @@ struct HistoryKeyboard: NSViewRepresentable {
             guard let model, let window = view?.window, window == NSApp.keyWindow else { return event }
             let handled = MainActor.assumeIsolated {
                 let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
-                if command && event.charactersIgnoringModifiers == "v" && NSPasteboard.general.canReadObject(forClasses: [NSImage.self]) {
+                if command && event.charactersIgnoringModifiers == "v" && Self.canPasteImage {
                     model.pasteReference(); return true
                 }
                 if window.firstResponder is NSTextView { return false }
-                if command && event.keyCode == 51, let item = model.selected { model.delete(item); return true }
+                if command && event.keyCode == 51 {
+                    if model.selection.count > 0 { model.requestTrashSelected(); return true }
+                    if let item = model.selected, !model.selection.isActive { model.delete(item); return true }
+                }
+                if command && event.charactersIgnoringModifiers == "a" && !model.shownHistory.isEmpty {
+                    model.selectAllShown(); return true
+                }
+                // Selected text elsewhere (an error, a prompt in the inspector) keeps its own ⌘C.
+                if command && event.charactersIgnoringModifiers == "c" && NSApp.target(forAction: #selector(NSText.copy(_:))) == nil {
+                    let items = model.selection.count > 0 ? model.selectedItems : model.selected.map { [$0] } ?? []
+                    if !items.isEmpty { model.copyImages(items); return true }
+                }
+                if event.keyCode == 53 && model.selection.isActive { model.selection.end(); return true }
                 if !command {
                     switch event.keyCode {
                     case 123: model.selectHistory(offset: -1); return true
@@ -218,6 +230,13 @@ struct HistoryKeyboard: NSViewRepresentable {
             return handled ? nil : event
         }
         return view
+    }
+    /// Image files count too: several copied at once don't read as an image.
+    private static var canPasteImage: Bool {
+        let pasteboard = NSPasteboard.general
+        return pasteboard.canReadObject(forClasses: [NSImage.self])
+            || pasteboard.canReadObject(forClasses: [NSURL.self], options: [
+                .urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.image.identifier]])
     }
     func updateNSView(_ view: NSView, context: Context) {}
     static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {

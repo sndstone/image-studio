@@ -44,8 +44,11 @@ class CoreTests(unittest.TestCase):
         self.memory_patch = patch.object(server, "memory_snapshot", return_value={
             "pressure": "ok", "free_bytes": 24 * 1024**3, "swap_bytes": 0, "total_bytes": 24 * 1024**3})
         self.memory_patch.start()
+        self.timings_patch = patch.object(timings, "FILE", self.root / "learned-timings.json")
+        self.timings_patch.start()  # jobs record their speed: never into this Mac's real file
 
     def tearDown(self):
+        self.timings_patch.stop()
         self.memory_patch.stop()
         self.state_patch.stop()
         self.temp.cleanup()
@@ -101,6 +104,57 @@ class CoreTests(unittest.TestCase):
             self.assertEqual((meta["loras"], meta["image_paths"], meta["guidance"]), ([], [], 1.0))
             self.assertEqual(meta["effective"]["engine"], "llama.cpp")
             self.assertTrue(meta["effective"]["nemotron_low_memory"])
+        estimate = server.estimate(server.EstimateRequest(**req.model_dump()))
+        self.assertEqual((estimate["basis"], estimate["steps_run"]), ("measured", 0))
+        self.assertGreaterEqual(estimate["seconds"], 10.2)
+
+    def test_nemotron_cancel_keeps_the_finished_images(self):
+        def sample(*args, cancelled, **kwargs):
+            server.state.cancel.set()
+            self.assertIs(cancelled, server.StopImageGenerationException)
+            return [([1], 10.0), ([2], 10.0)]  # one wave of the requested four finished
+        with patch.object(server, "OUTPUT_ROOT", self.root), \
+             patch.object(server.downloads, "status", return_value={"downloaded": True}), \
+             patch.object(downloads, "_snapshot", side_effect=[self.root, self.root]), \
+             patch.object(server.nemotron, "runtime"), patch.object(server.nemotron, "prepare_tokenizer"), \
+             patch.object(server.nemotron, "sample_batch", side_effect=sample), \
+             patch.object(server.nemotron, "load_decoder"), patch.object(server.nemotron, "release_pixel_cache"), \
+             patch.object(server.nemotron, "image_grid", side_effect=lambda tokens, *size: tokens), \
+             patch.object(server.nemotron, "decode_final", side_effect=lambda decoder, grids, *, low_memory: [
+                 Image.new("RGB", (256, 256)) for _ in grids]):
+            result = server.generate(self.req(model="nemotron-image-q4", seed=7, count=4))
+        self.assertTrue(result["cancelled"])
+        self.assertIsNone(result["error"])
+        self.assertEqual([item["seed"] for item in result["images"]], [7, 8])
+        self.assertTrue(all(Path(item["path"]).is_file() for item in result["images"]))
+
+    def test_batch_estimates_follow_the_waves(self):
+        def estimate(count, slots, low=False):
+            return timings.estimate_batch("nemotron-image-q4", 4, low, count, slots, 1.0)
+        self.assertEqual(estimate(1, 1), {"seconds": None, "load_seconds": None, "basis": "none"})
+        timings.record_batch("nemotron-image-q4", 4, False, 6, 1.0, 300, 2)
+        timings.record_batch("nemotron-image-q4", 4, False, 2, 0.5, 60, 1)
+        self.assertEqual(estimate(8, 6), {"seconds": 436.0, "load_seconds": None, "basis": "measured"})
+        single = estimate(1, 1)
+        self.assertEqual(single["basis"], "similar")
+        self.assertTrue(60 < single["seconds"] < 122)
+        self.assertEqual(estimate(1, 1, low=True)["basis"], "none")
+
+    def test_upscale_checks_memory(self):
+        low = {"pressure": "ok", "free_bytes": 6 * 1024**3, "swap_bytes": 0, "total_bytes": 24 * 1024**3}
+        request = server.UpscaleRequest(path="x.png")
+        self.assertEqual(server.preflight_upscale(request)["level"], "ok")
+        with patch.object(server, "memory_snapshot", return_value=low):
+            result = server.preflight_upscale(request)
+        self.assertEqual((result["level"], result["suggest_quant"]), ("critical", None))
+        source = self.root / "source.png"
+        Image.new("RGB", (16, 16)).save(source)
+        seen = []
+        with patch.object(server, "memory_snapshot", return_value=low), \
+             patch.object(server.downloads, "status", return_value={"downloaded": True}), \
+             patch.object(server, "_upscale", side_effect=lambda *args: seen.append(server.state.memory_warning) or {}):
+            server.upscale(server.UpscaleRequest(path=str(source)))
+        self.assertIn("16.0 GB", seen[0])
 
     def test_flux3_precisions_are_separate_downloads(self):
         int8, int4, bf16 = (catalog.get(f"flux3-klein-{p}") for p in ("int8", "int4", "bf16"))

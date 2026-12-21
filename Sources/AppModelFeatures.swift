@@ -252,26 +252,58 @@ extension AppModel {
         if wasPending { selected = history.first }
     }
 
-    func prepareJob(_ request: GenerateRequest) async throws -> GenerateRequest? {
-        var request = request
+    /// Checks memory first. Throws when the job shouldn't run.
+    func prepareJob(_ request: GenerateRequest, waited: Bool) async throws -> GenerateRequest {
         let flight: Preflight
         do { flight = try await retryBusy { try await self.backend.preflight(request) } }
         catch let error as BackendError where error.statusCode == 404 { return request }
         if jobCancelRequested { throw CancellationError() }
         preflightNote = flight.level == "ok" ? nil : flight.message
         guard flight.level == "critical" else { return request }
-        let alert = NSAlert()
-        alert.messageText = "Memory may be too low for this job"
-        alert.informativeText = flight.message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Generate anyway")
-        let offerFour = flight.suggest_quant == 4 && models.first(where: { $0.id == request.model })?.quant_options.contains(4) == true
-        if offerFour { alert.addButton(withTitle: "Use 4-bit") }
-        alert.addButton(withTitle: "Cancel")
-        let answer = alert.runModal()
-        if answer == .alertFirstButtonReturn { return request }
-        if offerFour && answer == .alertSecondButtonReturn { request.quantize = 4; return request }
-        return nil
+        var reduced = request
+        reduced.quantize = 4
+        let offersFourBit = flight.suggest_quant == 4 && models.first(where: { $0.id == request.model })?.quant_options.contains(4) == true
+        let fourBitFits = offersFourBit ? (try? await backend.preflight(reduced))?.level != "critical" : false
+        if jobCancelRequested { throw CancellationError() }
+        let kind = "\(request.model)|\(request.quantize)|\(request.width)x\(request.height)|\(request.image_paths.count)"
+        return try useFourBit(flight, kind: kind, waited: waited, offersFourBit: offersFourBit, fourBitFits: fourBitFits) ? reduced : request
+    }
+
+    func prepareUpscale(_ url: URL, waited: Bool) async throws {
+        let flight = try await retryBusy { try await self.backend.preflightUpscale(path: url.path) }
+        if jobCancelRequested { throw CancellationError() }
+        preflightNote = flight.level == "ok" ? nil : flight.message
+        guard flight.level == "critical" else { return }
+        _ = try useFourBit(flight, kind: "upscale", waited: waited, offersFourBit: false, fourBitFits: false)
+    }
+
+    /// Memory looks too low: whether to go on in 4-bit (true) or as asked (false). Throws when the job shouldn't run.
+    private func useFourBit(_ flight: Preflight, kind: String, waited: Bool, offersFourBit: Bool, fourBitFits: Bool) throws -> Bool {
+        var decision = queuedMemoryAction.decide(waited: waited, fourBitHelps: fourBitFits, earlierAnswer: memoryAnswers[kind])
+        if decision == .ask {
+            let alert = NSAlert()
+            alert.messageText = "Memory may be too low for this job"
+            alert.informativeText = flight.message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Generate anyway")
+            if offersFourBit { alert.addButton(withTitle: "Use 4-bit") }
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: decision = .run
+            case .alertSecondButtonReturn where offersFourBit: decision = .useFourBit
+            default: throw CancellationError()
+            }
+            memoryAnswers[kind] = decision
+        }
+        switch decision {
+        case .skip:
+            preflightNote = nil  // the failed job says it
+            throw BackendError(message: "Skipped: not enough free memory. Retry it when other apps are closed. " + flight.message)
+        case .useFourBit:
+            if waited { preflightNote = "Using 4-bit for this queued job: not enough free memory for the precision you chose." }
+            return true
+        case .run, .ask: return false
+        }
     }
 
     func retryBusy<T>(_ work: () async throws -> T) async throws -> T {
@@ -374,7 +406,7 @@ extension AppModel {
             // Pending jobs pause to avoid silently repeating a job interrupted by a relaunch.
             queuePaused = saved.paused
             holdRestored = !saved.jobs.isEmpty
-            queue = saved.jobs.map { var job = $0; job.restored = true; return job }
+            queue = saved.jobs.map { var job = $0; job.restored = true; job.waited = true; return job }
             failedJobs = saved.failed
             if !queue.isEmpty {
                 preflightNote = "\(queue.count) job\(queue.count == 1 ? "" : "s") from last time are waiting (paused). New images still start right away; press Resume to run them."
@@ -547,6 +579,12 @@ extension AppModel {
             return ((description?.searchText ?? "") + " " + name).contains(search)
         }
         if filteredHistory != filtered { filteredHistory = filtered }
+        if !selection.urls.isEmpty {
+            let shown = Set(shownHistory.map(\.url))
+            var kept = selection
+            kept.keep { shown.contains($0) }
+            if kept != selection { selection = kept }
+        }
     }
 
     /// macOS memory-pressure notifications, forwarded to the engine (it shrinks its cache, skips previews and

@@ -215,35 +215,44 @@ def _sample_wave(url, headers, prompt, grammar, budget, seed, streams):
     return [result if result is not None else incomplete for result in results]
 
 
+def slots_for(images):
+    """How many images are generated together."""
+    return min(PARALLEL_IMAGES if (total_memory() or 0) >= FULL_BATCH_MEMORY else 2, images)
+
+
 def sample_batch(executable, weights, tokenizer, prompt, width, height, seeds, check_cancel,
-                 on_ready, on_progress, on_preview=None, *, low_memory=False):
-    """Return one sample or exception per seed, in request order."""
+                 on_ready, on_progress, on_preview=None, *, low_memory=False, cancelled=()):
+    """Return one sample or exception per seed, in request order. `cancelled` is what check_cancel raises: when it
+    does after some waves finished, those samples are returned (fewer than seeds) instead of being thrown away."""
     ids, grammar, budget = _prepare(tokenizer, prompt, width, height)
-    slot_limit = PARALLEL_IMAGES if (total_memory() or 0) >= FULL_BATCH_MEMORY else 2
-    slots = min(slot_limit, len(seeds))
+    slots = slots_for(len(seeds))
     context = ((len(ids) + budget + 1 + 255) // 256) * 256
     results = []
     total = budget * len(seeds)
     # The server must shut down before the executor joins a worker blocked on its event stream.
-    with ThreadPoolExecutor(max_workers=1) as pool, \
-         _generator(executable, weights, slots, context, check_cancel, low_memory=low_memory) as endpoint:
-        on_ready(slots)
-        while len(results) < len(seeds):
-            check_cancel()
-            first = len(results)
-            # UINT32_MAX means "random seed" to llama.cpp. Split a wave across a seed rollover.
-            count = min(slots, len(seeds) - first, (2**32 - 1) - seeds[first])
-            streams = [[] for _ in range(count)]
-            job = pool.submit(_sample_wave, *endpoint, ids, grammar, budget, seeds[first], streams)
-            while not job.done():
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, \
+             _generator(executable, weights, slots, context, check_cancel, low_memory=low_memory) as endpoint:
+            on_ready(slots)
+            while len(results) < len(seeds):
                 check_cancel()
-                done = budget * first + sum(min(len(tokens), budget) for tokens in streams)
-                on_progress(done, total)
-                if on_preview is not None:
-                    on_preview(first, streams)
-                wait([job], timeout=0.2)
-            results.extend(job.result())
-            on_progress(budget * len(results), total)
+                first = len(results)
+                # UINT32_MAX means "random seed" to llama.cpp. Split a wave across a seed rollover.
+                count = min(slots, len(seeds) - first, (2**32 - 1) - seeds[first])
+                streams = [[] for _ in range(count)]
+                job = pool.submit(_sample_wave, *endpoint, ids, grammar, budget, seeds[first], streams)
+                while not job.done():
+                    check_cancel()
+                    done = budget * first + sum(min(len(tokens), budget) for tokens in streams)
+                    on_progress(done, total)
+                    if on_preview is not None:
+                        on_preview(first, streams)
+                    wait([job], timeout=0.2)
+                results.extend(job.result())
+                on_progress(budget * len(results), total)
+    except cancelled:
+        if not results:
+            raise
     return results
 
 

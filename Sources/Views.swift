@@ -35,6 +35,11 @@ struct ImageStudioApp: App {
                 Button("Costs…") { model.showCosts = true }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                 Divider()
+                Button(model.selection.isActive ? "Stop Selecting Images" : "Select Images") {
+                    if model.selection.isActive { model.selection.end() } else { model.startSelecting() }
+                }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(model.history.isEmpty)
                 Button("Clear History…") { model.requestClearHistory() }
                     .disabled(model.history.isEmpty || model.isGenerating)
             }

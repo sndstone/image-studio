@@ -150,6 +150,8 @@ struct GenerateBar: View {
         case "encoding": return prefix + "Reading prompt and input images…"
         case "denoising":
             return prefix + "Step \(s.step)/\(s.total_steps)" + ((s.passes ?? 1) > 1 ? " · 2 passes per step" : "") + timeLeft
+        case "sampling": return s.message + timeLeft  // several images at once, so no "Image 1/6"
+        case "decoding" where s.message.hasPrefix("Finishing"): return s.message
         case "decoding": return prefix + "Decoding image…"
         case "saving": return prefix + "Saving…"
         default: return s.message
@@ -173,13 +175,13 @@ struct EstimateLine: View {
     }
 
     private func text(_ e: Estimate) -> String {
-        let work = "\(e.steps_run) step\(e.steps_run == 1 ? "" : "s")" + (e.passes > 1 ? " × 2 passes" : "")
+        let work = e.steps_run == 0 ? nil : "\(e.steps_run) step\(e.steps_run == 1 ? "" : "s")" + (e.passes > 1 ? " × 2 passes" : "")
         guard let seconds = e.seconds else {
-            return "\(work) · no time estimate yet (first run of this model on this Mac)"
+            return (work.map { $0 + " · no" } ?? "No") + " time estimate yet (first run of this model on this Mac)"
         }
         var text = (e.basis == "similar" ? "roughly " : "≈ ") + formatDuration(seconds)
         if count > 1 { text += " for \(count) images" }
-        text += " · \(work)"
+        if let work { text += " · \(work)" }
         if let load = e.load_seconds, load > 1 { text += " · +\(formatDuration(load)) to load the model" }
         else if e.load_seconds == nil { text += " · plus loading the model" }
         return text

@@ -11,14 +11,17 @@ step() { printf '\n== %s\n' "$1"; }
 step "Shell syntax"
 for f in build.sh backend/setup.sh scripts/*.sh .githooks/*; do bash -n "$f"; done
 
+OUT=$(mktemp -d)
+trap 'rm -rf "$OUT"' EXIT
+
 step "Backend tests"
 PYTHON=${IMAGE_STUDIO_PYTHON:-"$HOME/Library/Application Support/Image Studio/venv/bin/python"}
 [ -x "$PYTHON" ] || PYTHON=python3
-(cd backend && PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -m unittest discover -s tests -q)
+# A temporary home folder, so no test can change the app's real settings, timings or caches.
+mkdir "$OUT/home"
+(cd backend && HOME="$OUT/home" PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -m unittest discover -s tests -q)
 
 step "Swift build (warnings are errors)"
-OUT=$(mktemp -d)
-trap 'rm -rf "$OUT"' EXIT
 swiftc -O -wmo -swift-version 5 -parse-as-library -warnings-as-errors \
   -target arm64-apple-macos14.0 -o "$OUT/ImageStudio" Sources/*.swift
 
@@ -31,6 +34,11 @@ step "Model resolution presets"
 swiftc -swift-version 5 -warnings-as-errors -parse-as-library \
   -o "$OUT/ResolutionTests" Sources/Resolution.swift tests/swift/ResolutionTests.swift
 "$OUT/ResolutionTests"
+
+step "History selection and queued memory rules"
+swiftc -swift-version 5 -warnings-as-errors -parse-as-library \
+  -o "$OUT/HistorySelectionTests" Sources/HistorySelection.swift Sources/MemoryPolicy.swift tests/swift/HistorySelectionTests.swift
+"$OUT/HistorySelectionTests"
 
 step "Finish notification wording"
 swiftc -swift-version 5 -warnings-as-errors -parse-as-library \

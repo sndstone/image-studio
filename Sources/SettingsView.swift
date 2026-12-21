@@ -44,10 +44,17 @@ struct GeneralSettingsView: View {
                     Text("Always").tag("always")
                     Text("Never").tag("never")
                 }
+                Picker("If a queued job may not fit", selection: $model.queuedMemoryAction) {
+                    Text("Use 4-bit, or skip it").tag(QueuedMemoryAction.reduce)
+                    Text("Run it anyway").tag(QueuedMemoryAction.run)
+                    Text("Ask me").tag(QueuedMemoryAction.ask)
+                }
             } header: {
                 Text("Memory")
             } footer: {
-                SettingsNote(loadedModelMemory + " Unloading gives that memory back to other apps; the next image loads the model again first.")
+                SettingsNote(loadedModelMemory + " Unloading gives that memory back to other apps; the next image loads the model again first. "
+                             + "A skipped job moves to the failed list, where you can retry it. Asking holds up the queue until you answer. "
+                             + "A job you start yourself always asks.")
             }
 
             Section {
@@ -93,7 +100,7 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 590)
+        .frame(width: 520, height: 660)
         .task { await model.refreshNotificationStatus() }
     }
 

@@ -44,8 +44,10 @@ struct QueuedJob: Identifiable, Hashable, Codable {
     var compareGroup: UUID?
     /// Restored from a previous session: waits for Resume, while jobs started now still run.
     var restored = false
+    /// Didn't start straight from a click, so nobody may be there to answer a question about it.
+    var waited = false
 
-    enum CodingKeys: String, CodingKey { case id, kind, title, compareGroup, restored }
+    enum CodingKeys: String, CodingKey { case id, kind, title, compareGroup, restored, waited }
 
     init(kind: Kind, title: String, compareGroup: UUID? = nil) {
         self.kind = kind
@@ -60,6 +62,7 @@ struct QueuedJob: Identifiable, Hashable, Codable {
         title = try c.decode(String.self, forKey: .title)
         compareGroup = try c.decodeIfPresent(UUID.self, forKey: .compareGroup)
         restored = try c.decodeIfPresent(Bool.self, forKey: .restored) ?? false
+        waited = try c.decodeIfPresent(Bool.self, forKey: .waited) ?? false
     }
 }
 
@@ -232,6 +235,11 @@ final class AppModel: ObservableObject {
     @Published var modelErrors: [String: String] = [:]
     @Published var embedMetadata = UserDefaults.standard.bool(forKey: "embedMetadata") { didSet { updateEngineSettings() } }
     @Published var lowMemory = UserDefaults.standard.string(forKey: "lowMemory") ?? "auto" { didSet { updateEngineSettings() } }
+    @Published var queuedMemoryAction = UserDefaults.standard.string(forKey: "queuedMemoryAction").flatMap(QueuedMemoryAction.init) ?? .reduce {
+        didSet { UserDefaults.standard.set(queuedMemoryAction.rawValue, forKey: "queuedMemoryAction") }
+    }
+    /// What the user answered about low memory, per kind of job, until the queue is empty.
+    var memoryAnswers: [String: QueuedMemoryAction.Decision] = [:]
     @Published var offline = UserDefaults.standard.bool(forKey: "offline") { didSet { updateEngineSettings() } }
     @Published var googleSize: String? { didSet { editorSettingsChanged() } }  // nil follows the size fields
     @Published var googleBackground = "AUTO" { didSet { editorSettingsChanged() } }
@@ -283,7 +291,9 @@ final class AppModel: ObservableObject {
     @Published var currentJob: QueuedJob?
     @Published var previewImage: NSImage?  // live preview of the image being generated
     @Published var compareItems: [HistoryItem] = [] { didSet { for item in compareItems { loadMetadata(for: item.url) } } }  // shown side by side when non-empty
-    @Published var compareSelection: Set<URL> = []  // history items picked with ⌘-click
+    @Published var selection = HistorySelection()  // history items picked for an action on several at once
+    @Published var confirmTrashSelection = false
+    @Published var showExportSelection = false
     @Published var showCompareSheet = false
     @Published var livePreview = UserDefaults.standard.object(forKey: "livePreview") as? Bool ?? true {
         didSet {
@@ -645,6 +655,8 @@ final class AppModel: ObservableObject {
     }
 
     func enqueue(_ job: QueuedJob) {
+        var job = job
+        job.waited = isGenerating || queuePaused || !queue.isEmpty
         queue.append(job)
         runNextJob()
     }
@@ -684,7 +696,7 @@ final class AppModel: ObservableObject {
                 let items: [HistoryItem]
                 switch job.kind {
                 case .generate(let request):
-                    guard let checked = try await prepareJob(request) else { throw CancellationError() }
+                    let checked = try await prepareJob(request, waited: job.waited)
                     let response = try await retryBusy { try await self.backend.generate(checked) }
                     if let error = response.error {
                         errorMessage = error
@@ -693,7 +705,6 @@ final class AppModel: ObservableObject {
                     items = response.images.map {
                         HistoryItem(url: URL(fileURLWithPath: $0.path), seed: $0.seed, seconds: $0.seconds)
                     }
-                    if !randomSeed, job.compareGroup == nil, let last = items.last { seed = last.seed }
                 case .cloudBatch(let requests):
                     let response = try await retryBusy { try await self.backend.generateCloudBatch(requests) }
                     // Each model fails on its own, so Retry only runs (and bills) the ones that did.
@@ -708,6 +719,7 @@ final class AppModel: ObservableObject {
                         HistoryItem(url: URL(fileURLWithPath: $0.path), seed: $0.seed, seconds: $0.seconds)
                     }
                 case .upscale(let url, let scale, let softness):
+                    try await prepareUpscale(url, waited: job.waited)
                     let result = try await retryBusy { try await self.backend.upscale(path: url.path, scale: scale, softness: softness) }
                     if result.cancelled == true { throw CancellationError() }
                     guard let path = result.path, let seed = result.seed else {
@@ -733,7 +745,10 @@ final class AppModel: ObservableObject {
             await refreshModels()
             runNextJob()
             updateActivity()
-            if !isGenerating { announceFinishedRun() }
+            if !isGenerating {
+                memoryAnswers = [:]
+                announceFinishedRun()
+            }
         }
     }
 
@@ -1251,16 +1266,6 @@ final class AppModel: ObservableObject {
         referenceNotice = nil
     }
 
-    func toggleCompareSelection(_ item: HistoryItem) {
-        if compareSelection.contains(item.url) { compareSelection.remove(item.url) } else { compareSelection.insert(item.url) }
-    }
-
-    func compareSelected() {
-        compareItems = history.filter { compareSelection.contains($0.url) }
-        activeCompareGroup = nil
-        compareSelection = []
-    }
-
     func closeCompare() {
         compareItems = []
         activeCompareGroup = nil
@@ -1295,7 +1300,7 @@ final class AppModel: ObservableObject {
                 return
             }
             let knownURLs = Set((history + historyIndex + compareItems).map(\.url))
-                .union(compareSelection).union(selected.map { [$0.url] } ?? [])
+                .union(selection.urls).union(selected.map { [$0.url] } ?? [])
             let result = await Task.detached(priority: .utility) { () -> (Set<URL>, [String], [URL]) in
                 let fm = FileManager.default
                 var failures: [String] = []
@@ -1319,31 +1324,10 @@ final class AppModel: ObservableObject {
             history.removeAll { removed($0.url) }
             historyIndex.removeAll { removed($0.url) }
             compareItems.removeAll { removed($0.url) }
-            compareSelection = compareSelection.filter { !removed($0) }
+            selection.keep { !removed($0) }
             if let selected, removed(selected.url) { self.selected = history.first }
             forgetRemovedImages()
             if !result.1.isEmpty { errorMessage = "Could not clear some history folders: " + result.1.joined(separator: "\n") }
         }
-    }
-
-    func delete(_ item: HistoryItem) {
-        guard !pathsInUse.contains(item.url.path) else { errorMessage = "This image is used by reference images or a queued/running job. Remove that input first."; return }
-        do { try FileManager.default.trashItem(at: item.url, resultingItemURL: nil) }
-        catch { errorMessage = "Could not trash the image: " + error.localizedDescription; return }
-        let sidecar = item.url.deletingPathExtension().appendingPathExtension("json")
-        if FileManager.default.fileExists(atPath: sidecar.path) {
-            do { try FileManager.default.trashItem(at: sidecar, resultingItemURL: nil) }
-            catch { errorMessage = "The image was trashed, but its settings could not be removed: " + error.localizedDescription }
-        }
-        historyRevision += 1
-        invalidateMetadata(at: item.url, removed: true)
-        historyDescriptions[item.url.path] = nil
-        ImageThumbnails.purge()
-        history.removeAll { $0.url == item.url }
-        historyIndex.removeAll { $0.url == item.url }
-        compareItems.removeAll { $0.url == item.url }
-        compareSelection.remove(item.url)
-        if selected == item { selected = history.first }
-        forgetRemovedImages()
     }
 }
