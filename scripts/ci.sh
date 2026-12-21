@@ -59,9 +59,11 @@ while IFS= read -r -d '' f; do FILES+=("$f"); done < <(git ls-files -z --cached 
 if HITS=$(grep -nIiE "$PATTERNS" "${FILES[@]}" | grep -v '^scripts/ci\.sh:'); then
   echo "$HITS"; echo "privacy scan: remove the matches above" >&2; exit 1
 fi
-# Only the app icon may be committed as an image; example images tend to come from personal photos.
-if IMAGES=$(printf '%s\n' "${FILES[@]}" | grep -iE '\.(png|jpe?g|heic|webp|gif|tiff?)$' | grep -v '^assets/icon\.png$'); then
-  echo "$IMAGES"; echo "privacy scan: images other than assets/icon.png are not allowed" >&2; exit 1
+# Only the app icon and the README screenshots, by name, may be committed as images: example images tend to come from
+# personal photos. Take screenshots with generated images in a separate library, and list a new one here.
+ALLOWED='^assets/(icon\.png|screenshots/(main|edit|select|compare)\.webp)$'
+if IMAGES=$(printf '%s\n' "${FILES[@]}" | grep -iE '\.(png|jpe?g|heic|webp|gif|tiff?)$' | grep -vE "$ALLOWED"); then
+  echo "$IMAGES"; echo "privacy scan: only the app icon and the listed screenshots are allowed" >&2; exit 1
 fi
 
 printf '\nCI passed\n'

@@ -10,6 +10,20 @@ sit next to them when you add your own API keys.
 - Size presets or custom size, steps, guidance, seed, batch count, 8/4-bit/full precision, optional LoRA
 - Results are saved to `~/Pictures/Image Studio/<date>/` with a `.json` sidecar of the settings
 
+![Image Studio with a generated photo of a fox, the prompt on the left and the history below](assets/screenshots/main.webp)
+
+## Screenshots
+
+| Edit with a reference image | Compare results |
+| --- | --- |
+| ![Editing: the fox from the reference image, moved to an autumn forest](assets/screenshots/edit.webp) | ![Four versions of the same prompt side by side](assets/screenshots/compare.webp) |
+
+Select several images to copy, export, compare or delete them together:
+
+![The history grid with five images selected](assets/screenshots/select.webp)
+
+All images shown were made in Image Studio with FLUX.3 klein (INT4), running on the Mac itself.
+
 ## Install
 
 Requires an Apple Silicon Mac with macOS 14 or later. The app shows each model's memory need; Qwen-Image
@@ -239,7 +253,7 @@ scripts/ci.sh              # shell syntax, backend tests, Swift build with warni
 ```
 
 CI runs locally rather than on hosted runners. The privacy scan rejects home-folder paths, private IP
-addresses, `.local` hostnames, tokens, and committed images other than the app icon; add personal patterns
+addresses, `.local` hostnames, tokens, and committed images other than the app icon and the README screenshots; add personal patterns
 (names, hostnames) to `.git/info/private-patterns`, which is never committed. Backend tests use the app's runtime
 in `~/Library/Application Support/Image Studio/venv` (override with `IMAGE_STUDIO_PYTHON`).
 
